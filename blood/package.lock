@@ -10,7 +10,7 @@ Lock {
     }
     LockedDep {
       name: "botlib"
-      url: "file:///Users/odonckers/dev/projects/botd/botlib"
+      url: "https://github.com/odonckers/botlib.git"
       version: "0.1.0"
       commit: "25fdb1ce3d70da1cd2a3e3c306247f80291199ff"
       hash: "blake3:1fb9a2b1cdb56cac0e24ea8d24a76d06f25f94bc7393c1aee59b2452b940ad42"
