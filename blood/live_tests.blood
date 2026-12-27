@@ -36,13 +36,30 @@ test "the live renderer shows labels and discards a stale selection" {
   assert s.choice == 0
 }
 
-test "review never offers a clipped choice" {
+test "review supports wrapped long summaries, long labels, >2 options, and Unicode without botui fallback" {
   let p = botlib.client.Pending {
-    id: "r", turn: "t", agent: false, summary: "Inspect fixture",
-    options: [botlib.client.Choice { id: "choice", label: "Allow changes to the entire folder" }],
+    id: "r", turn: "t", agent: false,
+    summary: "Inspect a very long file path summary that wraps cleanly across narrow panes",
+    options: [
+      botlib.client.Choice { id: "allow_once", label: "Allow changes to the entire folder ✓" },
+      botlib.client.Choice { id: "allow_session", label: "許可する (session)" },
+      botlib.client.Choice { id: "reject_once", label: "Reject — café" },
+    ],
   }
-  assert !reviewable(p, 34)
+  assert reviewable(p, 34)
   assert reviewable(p, 90)
+  let s = live("01941234-0abc-7000-8000-111111111111")
+  s.client.live = true
+  s.client.exists = true
+  s.client.host.role = "operator"
+  s.client.pending.push(p)
+  let app = tui.TestApp.new_mono<Intent>(38, 12)
+  app.draw { mut v => thread(mut s, mut v) }
+  assert !app.contains("botui")
+  assert app.contains("Tab to review")
+  s.review = true
+  app.draw { mut v => thread(mut s, mut v) }
+  assert app.contains("1  Allow changes")
 }
 
 test "a pending request takes priority over a message receipt" {
@@ -201,8 +218,8 @@ test "review requires visible unique option ids and exact labels" {
   p.options[1].label = "Reject once"
   p.options[1].id = "reject_once\u{2066}"
   assert !reviewable(p, 80)
-  p.options[1].id = "reject_an_option_with_an_id_too_long_to_fit"
-  assert !reviewable(p, 34)
+  p.options[1].id = "reject_an_option_with_an_id_that_wraps_cleanly"
+  assert reviewable(p, 34)
   p.options[1].id = "reject_once"
   assert reviewable(p, 34)
 }
@@ -237,9 +254,9 @@ test "named tools and commands retain status in the transcript and activity pane
   s.client.items.push(botlib.client.Item { id: "j", turn: "t", kind: "command", text: "check", status: "failed" })
   let app = tui.TestApp.new_mono<Intent>(96, 18)
   app.draw { mut v => thread(mut s, mut v) }
-  assert app.row(2).contains("Tool  Failed  read")
-  assert app.row(3).contains("Command  Failed  check")
-  assert app.row(3).split("Command  Failed  check").len() == 3
+  assert app.row(3).contains("Tool  Failed  read")
+  assert app.row(4).contains("Command  Failed  check")
+  assert app.row(4).split("Command  Failed  check").len() == 3
   s.client.items[1].text = "check --a-very-long-argument-that-will-not-fit"
   s.client.items[0].status = "denied"
   app.resize(34, 12)

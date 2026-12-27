@@ -1,0 +1,188 @@
+namespace pulse
+
+fn feed_ws_json(mut s: Live, json: str) -> std.bytes.Bytes {
+  let raw = botlib.frame(json)
+  let out = s.workspace.feed(raw.view_of())
+  sync_workspace_state(mut s)
+  out
+}
+
+test "workspace client and host registry project multi-host bots, projects, sessions, and tasks" {
+  provide { std.sys.Host } {
+    let tid = "01941234-0abc-7000-8000-111111111111"
+    let pid = "01941234-0abc-7000-8000-222222222222"
+    let bid = "01941234-0abc-7000-8000-333333333333"
+    let task_id = "01941234-0abc-7000-8000-444444444444"
+    let s = live_workspace("workstation", tid)
+    assert !s.workspace.start().is_empty()
+    let sub_req = feed_ws_json(mut s, r#"{"type":"hello","protocol":1,"server":"workstation","role":"operator","log_id":"01941234-0abc-7000-8000-999999999999","heartbeat_ms":1000}"#)
+    assert !sub_req.is_empty()
+    let _ = feed_ws_json(mut s, "{\"type\":\"snapshot\",\"subscription\":1,\"sequence\":1,\"body\":{\"kind\":\"shell\",\"projects\":[{\"id\":\"${pid}\",\"title\":\"botd\"}],\"bots\":[{\"id\":\"${bid}\",\"name\":\"chief\",\"description\":\"Lead coordinator\",\"standing_thread\":\"${tid}\",\"host\":\"workstation\",\"role\":\"lead\",\"online\":true}],\"threads\":[{\"id\":\"${tid}\",\"title\":\"Main Session\",\"project\":\"${pid}\",\"profile\":\"default\",\"model\":{\"model\":\"claude\"},\"status\":\"idle\",\"archived\":false,\"open_decisions\":0}],\"tasks\":[{\"id\":\"${task_id}\",\"title\":\"Ship release\",\"phase\":\"running\",\"doing\":\"building\",\"needs_user\":false,\"bot\":\"${bid}\",\"from_bot\":\"chief\",\"from_host\":\"workstation\",\"to_bot\":\"builder\",\"to_host\":\"nas\",\"direction\":\"cross_server\",\"hops\":1}]}}")
+    let _ = feed_ws_json(mut s, "{\"type\":\"snapshot\",\"subscription\":2,\"sequence\":2,\"body\":{\"kind\":\"thread\",\"stream\":{\"id\":\"${tid}\",\"version\":1,\"thread\":{\"id\":\"${tid}\",\"title\":\"Main Session\",\"turns\":[{\"id\":\"u1\",\"state\":{\"phase\":\"running\"}}],\"items\":[],\"requests\":[]}}}}")
+    assert s.workspace.shell_live() && s.workspace.thread_live()
+    assert s.registry.connected_count() == 1
+    assert s.registry.federated_bots().len() == 1
+    assert s.registry.all_tasks().len() == 1
+    assert s.registry.all_tasks()[0].1.to_host == "nas"
+
+    // Register a second remote NAS daemon with its own bot.
+    assert s.registry.register(botlib.hosts.HostConfig {
+      alias: "nas",
+      role: "nas",
+      endpoint: botlib.transport.Endpoint.Tcp { target: botlib.transport.TcpEndpoint { host: "10.0.0.5", port: 4141u16, token: "tok" } },
+    })
+    let nas_sh = botlib.client.shell("nas")
+    nas_sh.live = true
+    nas_sh.closed = false
+    nas_sh.host = botlib.client.Host { server: "nas", log_id: "01941234-0abc-7000-8000-aaaaaaaaaaaa", role: "operator", heartbeat_ms: 1000 }
+    nas_sh.bots.push(botlib.client.Bot {
+      id: "nas-builder",
+      name: "builder",
+      description: "Build worker on NAS",
+      standing_thread: "01941234-0abc-7000-8000-555555555555",
+      host: "nas",
+      role: "worker",
+      online: true,
+    })
+    sync_shell_client(mut s, "nas", nas_sh)
+    assert s.registry.connected_count() == 2
+    assert s.registry.federated_bots().len() == 2
+
+    // Render Bots, Sessions, Projects, and Tasks overlays at 120x36 and 80x24.
+    for dims in [(120u16, 36u16), (80u16, 24u16)] {
+      let app = tui.TestApp.new<Intent>(dims.0, dims.1)
+      open_overlay(mut s, .Bots)
+      app.draw { mut v => thread(mut s, mut v) }
+      assert app.contains("Hosts & Federated Bots")
+      assert app.contains("chief@workstation") && app.contains("builder@nas")
+
+      open_overlay(mut s, .Sessions)
+      app.draw { mut v => thread(mut s, mut v) }
+      assert app.contains("Sessions & Threads") && app.contains("Main Session")
+
+      open_overlay(mut s, .Projects)
+      app.draw { mut v => thread(mut s, mut v) }
+      assert app.contains("Projects") && app.contains("botd")
+
+      open_overlay(mut s, .Tasks)
+      app.draw { mut v => thread(mut s, mut v) }
+      assert app.contains("Tasks & Handoffs")
+      assert app.contains("Ship release")
+      assert app.contains("chief@workstation -> builder@nas (cross_server)")
+    }
+  }
+}
+
+test "slash commands drive task submission, peer/cross-server handoff, peer review, and host add" {
+  provide { std.sys.Host } {
+    let tid = "01941234-0abc-7000-8000-111111111111"
+    let s = live(tid)
+    assert !s.client.start().is_empty()
+    incoming(mut s, r#"{"type":"hello","protocol":1,"server":"workstation","role":"operator","log_id":"01941234-0abc-7000-8000-999999999999","heartbeat_ms":1000}"#)
+    incoming(mut s, "{\"type\":\"snapshot\",\"subscription\":1,\"sequence\":1,\"body\":{\"kind\":\"thread\",\"stream\":{\"id\":\"${tid}\",\"version\":1,\"thread\":{\"id\":\"${tid}\",\"title\":\"Chief\",\"turns\":[],\"items\":[],\"requests\":[]}}}}")
+    let app = tui.TestApp.new<Intent>(120, 36)
+    app.draw { mut v => thread(mut s, mut v) }
+
+    // Submit a task via /task.
+    let task_wire = try { run_slash_command(mut s, "/task builder Run full build")? } catch { std.os.Errno { .. } => { assert false; return } }
+    assert !task_wire.is_empty()
+    assert std.text.from_utf8_lossy(task_wire.view_of()).contains("submit_task")
+    s.client.inflight = ""
+    s.epoch = s.client.epoch
+
+    // Cross-server handoff via /handoff <task_id> <bot>@<host> <reason>.
+    let hf_wire = try { run_slash_command(mut s, "/handoff task-42 builder@nas Needs NAS GPU")? } catch { std.os.Errno { .. } => { assert false; return } }
+    assert !hf_wire.is_empty()
+    let hf_text = std.text.from_utf8_lossy(hf_wire.view_of())
+    assert hf_text.contains("handoff_task") && hf_text.contains("cross_server") && hf_text.contains("nas")
+    s.client.inflight = ""
+    s.epoch = s.client.epoch
+
+    // Incoming peer task review and approval via /peer.
+    let rev_wire = try { run_slash_command(mut s, "/peer review peer-task-9")? } catch { std.os.Errno { .. } => { assert false; return } }
+    assert std.text.from_utf8_lossy(rev_wire.view_of()).contains("review_peer_task")
+    let dec_wire = try { run_slash_command(mut s, "/peer approve peer-task-9 rev-token-1")? } catch { std.os.Errno { .. } => { assert false; return } }
+    let dec_text = std.text.from_utf8_lossy(dec_wire.view_of())
+    assert dec_text.contains("decide_peer_task") && dec_text.contains("\"approve\":true")
+
+    // Add remote host dynamically via /host add.
+    let _ = try { run_slash_command(mut s, "/host add cloud tcp://10.0.1.9:4141 secret-tok")? } catch { std.os.Errno { .. } => { assert false; return } }
+    assert s.registry.find("cloud") is .Some(_)
+    assert s.pending_host_add is .Some(req) && req.alias == "cloud"
+  }
+}
+
+test "multi-option approval and free-text agent decision review send answer and answer_text" {
+  provide { std.sys.Host } {
+    let tid = "01941234-0abc-7000-8000-111111111111"
+    let s = live(tid)
+    assert !s.client.start().is_empty()
+    incoming(mut s, r#"{"type":"hello","protocol":1,"server":"workstation","role":"operator","log_id":"01941234-0abc-7000-8000-999999999999","heartbeat_ms":1000}"#)
+    incoming(mut s, "{\"type\":\"snapshot\",\"subscription\":1,\"sequence\":1,\"body\":{\"kind\":\"thread\",\"stream\":{\"id\":\"${tid}\",\"version\":1,\"thread\":{\"id\":\"${tid}\",\"title\":\"Approvals\",\"turns\":[{\"id\":\"u1\",\"state\":{\"phase\":\"running\"}}],\"items\":[],\"requests\":[{\"id\":\"req1\",\"turn\":\"u1\",\"details\":{\"kind\":\"approval\",\"summary\":\"Deploy build artifact\",\"options\":[{\"id\":\"once\",\"label\":\"Allow once\"},{\"id\":\"session\",\"label\":\"Allow session\"},{\"id\":\"always\",\"label\":\"Allow always ✓\"},{\"id\":\"deny\",\"label\":\"Deny\"}]}}],\"decisions\":[{\"id\":\"dec1\",\"state\":\"open\",\"question\":\"Provide release notes summary\",\"options\":[]}]}}}}")
+    let app = tui.TestApp.new<Intent>(80, 24)
+    app.draw { mut v => thread(mut s, mut v) }
+    assert app.contains("Pending (2)   Tab to review") && !app.contains("botui")
+
+    // Select 3rd option ("Allow always ✓") via digit '3' + Enter!
+    press(mut s, terminal.KEY_TAB)
+    app.draw { mut v => thread(mut s, mut v) }
+    assert app.contains("3  Allow always ✓") && app.contains("4  Deny")
+    press(mut s, '3')
+    app.draw { mut v => thread(mut s, mut v) }
+    assert app.contains("Confirm  Allow always ✓")
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, key: terminal.KEY_ENTER, kind: terminal.KEY_PRESS, mods: 0, us_key: .None }
+    let ans_wire = try { handle(mut s, enter, [])? } catch { std.os.Errno { .. } => { assert false; return } }
+    let ans_text = std.text.from_utf8_lossy(ans_wire.view_of())
+    assert ans_text.contains("answer_request") && ans_text.contains("\"option\":\"always\"")
+
+    // Now test free-text agent decision (`answer_text`) on dec1!
+    s.client.pending.retain { p => p.id == "dec1" }
+    s.client.inflight = ""
+    s.composer = .Editing
+    s.review = false
+    s.client.epoch += 1
+    app.draw { mut v => thread(mut s, mut v) }
+    press(mut s, terminal.KEY_TAB)
+    app.draw { mut v => thread(mut s, mut v) }
+    assert s.review_text_mode && app.contains("Free-text answer")
+    s.decision_editor.paste("Ship v1.2 with Highlands theme")
+    let txt_wire = try { handle(mut s, enter, [])? } catch { std.os.Errno { .. } => { assert false; return } }
+    let txt_str = std.text.from_utf8_lossy(txt_wire.view_of())
+    assert txt_str.contains("answer_decision") && txt_str.contains("Ship v1.2 with Highlands theme")
+  }
+}
+
+test "turn_primed status and item output inspector render cleanly in activity rail and overlay" {
+  provide { std.sys.Host } {
+    let tid = "01941234-0abc-7000-8000-111111111111"
+    let item_id = "01941234-0abc-7000-8000-777777777777"
+    let s = live(tid)
+    assert !s.client.start().is_empty()
+    incoming(mut s, r#"{"type":"hello","protocol":1,"server":"workstation","role":"operator","log_id":"01941234-0abc-7000-8000-999999999999","heartbeat_ms":1000}"#)
+    incoming(mut s, "{\"type\":\"snapshot\",\"subscription\":1,\"sequence\":1,\"body\":{\"kind\":\"thread\",\"stream\":{\"id\":\"${tid}\",\"version\":1,\"thread\":{\"id\":\"${tid}\",\"title\":\"Priming & Output\",\"turns\":[{\"id\":\"u1\",\"state\":{\"phase\":\"running\"}}],\"items\":[{\"id\":\"${item_id}\",\"turn\":\"u1\",\"content\":{\"harness\":{\"kind\":\"command\",\"command\":\"blood test\"}},\"outcome\":{\"status\":\"completed\"}}],\"requests\":[]}}}}")
+    // Fold turn_primed with 5 primed items!
+    incoming(mut s, r#"{"type":"event","subscription":1,"previous":1,"sequence":2,"body":{"kind":"thread","version":2,"event":{"type":"turn_primed","turn":"u1","item_count":5,"degraded":false}}}"#)
+    let app = tui.TestApp.new<Intent>(120, 36)
+    app.draw { mut v => thread(mut s, mut v) }
+    assert app.contains("Memory  5 primed")
+
+    // Fold degraded turn_primed warning!
+    incoming(mut s, r#"{"type":"event","subscription":1,"previous":2,"sequence":3,"body":{"kind":"thread","version":3,"event":{"type":"turn_primed","turn":"u1","item_count":0,"degraded":true,"warning":"memd timeout"}}}"#)
+    app.draw { mut v => thread(mut s, mut v) }
+    assert app.contains("Memory  degraded: memd timeout")
+
+    // Open Item Output Inspector via Ctrl+O and inspect loaded command output!
+    let ctrl_o = terminal.Event.Key { code: 'o', key: 'o', kind: terminal.KEY_PRESS, mods: terminal.MOD_CTRL, us_key: .None }
+    let out_req = try { handle(mut s, ctrl_o, [])? } catch { std.os.Errno { .. } => { assert false; return } }
+    assert std.text.from_utf8_lossy(out_req.view_of()).contains("item_output")
+    s.client.output = botlib.client.Output {
+      item: item_id,
+      state: "ready",
+      result: std.json.decode(r#"{"kind":"command","exit_code":0,"output":"all 60 tests passed"}"#) ?? .Null,
+    }
+    app.draw { mut v => thread(mut s, mut v) }
+    assert app.contains("Item Output Inspector")
+    assert app.contains("Command output (exit 0)")
+    assert app.contains("all 60 tests passed")
+  }
+}

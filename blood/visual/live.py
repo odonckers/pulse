@@ -52,7 +52,7 @@ def exercise(root, env):
     thread = daemon("new", "--project", str(root), "--model", "fixture/default", "probe").strip()
     with terminal((34, 10), "mono", "attach", "--thread", thread, daemon=env) as fd:
         screen = Screen(34, 10)
-        update(screen, fd, b"", b"Review in botui")
+        update(screen, fd, b"", b"Ambiguous choices")
         update(screen, fd, b"\t", b"Read only")
         update(screen, fd, b"\x1b[O", b"Inactive")
         screen.find("Read only   Cannot show choices")

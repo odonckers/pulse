@@ -75,9 +75,9 @@ fn key(mut s: Workspace, code: u32, mods: u8) -> Intent {
   .None
 }
 
-fn details(t: ThreadView, mut v: tui.View<Intent>) {
-  v.text("Task  ${t.progress}", .{ bold: true })
-  v.text("Tool  ${t.tool}")
+fn details(t: ThreadView, colors: Palette, mut v: tui.View<Intent>) {
+  v.text("Task  ${t.progress}", .{ foreground: colors.normal, bold: true })
+  v.text("Tool  ${t.tool}", .{ foreground: colors.muted })
 }
 
 fn draw(mut s: Workspace, mut v: tui.View<Intent>) {
@@ -95,26 +95,30 @@ fn draw(mut s: Workspace, mut v: tui.View<Intent>) {
   let paper = colors.paper
   let ink = colors.ink
   let normal = colors.normal
+  let inner: u16 = if width > 2u16 { width - 2u16 } else { width }
   v.col(tui.Box { width: .Fill, height: .Fill, background: paper, padding: .x(1) }) { mut v =>
     if short {
-      v.text("Resize to 34x10", .{ bold: true })
-      v.text("Ctrl-Q quit")
+      v.text("Resize to 34x10", .{ foreground: normal, bold: true })
+      v.text("Ctrl-Q quit", .{ foreground: colors.muted })
     } else {
       masthead("${s.thread.title}   FIXTURE", colors, mut v)
+      if height >= 16u16 {
+        dither_divider(1u32, inner, colors, mut v)
+      }
       v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         v.col(tui.Box { width: .Fill, height: .Fill, justify: .Center }) { mut v =>
           v.text("You    ${s.thread.prompt}", .{ foreground: normal })
-          v.text("Chief  ${s.thread.reply}", .{ foreground: normal })
+          v.text("Chief  ${s.thread.reply}", .{ foreground: colors.secondary })
         }
         if wide {
           v.col(tui.Box { width: .fixed(28), justify: .Center, height: .Fill }) { mut v =>
-            details(s.thread, mut v)
+            details(s.thread, colors, mut v)
           }
         }
       }
-      if !wide { details(s.thread, mut v) }
+      if !wide { details(s.thread, colors, mut v) }
       if s.answered {
-        v.text("Request  Reviewed", .{ bold: true })
+        v.text("Request  Reviewed", .{ foreground: colors.ok, bold: true })
       } else {
         v.text("Request  ${s.thread.request}", .{ foreground: ink, bold: true })
       }
@@ -125,16 +129,16 @@ fn draw(mut s: Workspace, mut v: tui.View<Intent>) {
           .Deny => "Deny? Enter confirms",
           _ => "a approve   d deny",
         }
-        v.text(if s.active { label } else { "Inactive" }, .{ reverse: s.active, bold: true })
-        v.text(if s.active { "Esc back   Ctrl-Q quit" } else { "Ctrl-Q quit" })
+        v.text(if s.active { label } else { "Inactive" }, .{ foreground: normal, reverse: s.active, bold: true })
+        v.text(if s.active { "Esc back   Ctrl-Q quit" } else { "Ctrl-Q quit" }, .{ foreground: colors.muted })
       } else {
-        tui.text_input(mut v, "message", mut s.editor, "Write a message", .{ foreground: normal, background: paper, placeholder_color: normal })
+        tui.text_input(mut v, "message", mut s.editor, "Write a message", .{ foreground: normal, background: paper, placeholder_color: colors.muted })
         if s.answered {
-          v.text("Enter send   ^K stop   ^Q quit")
+          v.text("Enter send   ^K stop   ^Q quit", .{ foreground: colors.muted })
         } else if width >= 39 {
-          v.text("Enter send Tab review ^K stop ^Q quit")
+          v.text("Enter send Tab review ^K stop ^Q quit", .{ foreground: colors.muted })
         } else {
-          v.text("Enter send Tab review ^K ^Q quit")
+          v.text("Enter send Tab review ^K ^Q quit", .{ foreground: colors.muted })
         }
       }
     }

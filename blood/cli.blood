@@ -6,6 +6,10 @@ enum Mode { Live, Sessions, Fixture, Help, Invalid }
 struct Command {
   mode: Mode,
   host: str = "",
+  endpoint: str = "",
+  token: str = "",
+  pair: str = "",
+  device: str = "",
   bot: str = "",
   thread: str = "",
   session: str = "",
@@ -33,9 +37,51 @@ fn parse(args: Vec<str>) -> Command {
   }
   let cmd = Command { mode: .Live }
   let i = 0u64
-  if args.len() >= 2 && args[0] == "--host" && name(args[1]) {
-    cmd.host = args[1].clone()
-    i = 2
+  while i < args.len() {
+    let arg = args[i]
+    if arg == "--host" {
+      if !cmd.host.is_empty() || i + 1 >= args.len() || !name(args[i + 1]) {
+        return Command { mode: .Invalid }
+      }
+      cmd.host = args[i + 1].clone()
+      i += 2
+    } else if arg == "--endpoint" {
+      if !cmd.endpoint.is_empty() || i + 1 >= args.len()
+        || botlib.transport.parse_endpoint(args[i + 1]) is .None {
+        return Command { mode: .Invalid }
+      }
+      cmd.endpoint = args[i + 1].clone()
+      i += 2
+    } else if arg == "--token" {
+      if !cmd.token.is_empty() || i + 1 >= args.len() || !name(args[i + 1]) {
+        return Command { mode: .Invalid }
+      }
+      cmd.token = args[i + 1].clone()
+      i += 2
+    } else if arg == "--pair" {
+      if !cmd.pair.is_empty() || i + 1 >= args.len() || !name(args[i + 1]) {
+        return Command { mode: .Invalid }
+      }
+      cmd.pair = args[i + 1].clone()
+      i += 2
+    } else if arg == "--device" {
+      if !cmd.device.is_empty() || i + 1 >= args.len() || !name(args[i + 1]) {
+        return Command { mode: .Invalid }
+      }
+      cmd.device = args[i + 1].clone()
+      i += 2
+    } else {
+      break
+    }
+  }
+  // Token, pairing proof, or device name require an explicit remote TCP/TLS endpoint.
+  if (!cmd.token.is_empty() || !cmd.pair.is_empty() || !cmd.device.is_empty()) {
+    if cmd.endpoint.is_empty() { return Command { mode: .Invalid } }
+    let .Some(ep) = botlib.transport.parse_endpoint(cmd.endpoint) else { return Command { mode: .Invalid } }
+    if !(ep is .Tcp { .. }) { return Command { mode: .Invalid } }
+  }
+  if !cmd.token.is_empty() && !cmd.pair.is_empty() {
+    return Command { mode: .Invalid }
   }
   if args.len() == i { return cmd }
   if args.len() == i + 1 && args[i] == "sessions" {
@@ -59,4 +105,65 @@ fn parse(args: Vec<str>) -> Command {
     return cmd
   }
   Command { mode: .Invalid }
+}
+
+fn socket_path(runtime: str, state: str, home: str) -> str {
+  if runtime.starts_with("/") { return "${runtime}/botd/server.sock" }
+  if state.starts_with("/") { return "${state}/botd/run/server.sock" }
+  if home.starts_with("/") { return "${home}/.local/state/botd/run/server.sock" }
+  ""
+}
+
+fn effective_host_alias(cmd: Command) -> str {
+  if !cmd.host.is_empty() { return cmd.host.clone() }
+  if !cmd.endpoint.is_empty() {
+    if botlib.transport.parse_endpoint(cmd.endpoint) is .Some(ep) {
+      match ep {
+        .Tcp { target } => return target.host.clone(),
+        .Unix { .. } => return "local",
+        .Bridge { .. } => return "bridge",
+      }
+    }
+  }
+  "local"
+}
+
+struct EndpointEnv {
+  runtime: str = "",
+  state: str = "",
+  home: str = "",
+  local_mode: str = "",
+  route_bin: str = "",
+}
+
+fn resolve_endpoint(cmd: Command, env: EndpointEnv) -> Option<botlib.transport.Endpoint> {
+  if !cmd.endpoint.is_empty() {
+    let .Some(ep) = botlib.transport.parse_endpoint(cmd.endpoint) else { return .None }
+    return match ep {
+      .Tcp { target } => .Some(.Tcp {
+        target: botlib.transport.TcpEndpoint {
+          host: target.host,
+          port: target.port,
+          server_name: target.server_name,
+          pin_sha256: target.pin_sha256,
+          token: cmd.token.clone(),
+          pair_proof: cmd.pair.clone(),
+          pair_device_name: cmd.device.clone(),
+          peer_host: target.peer_host,
+        },
+      }),
+      other => .Some(other),
+    }
+  }
+  let local = cmd.host.is_empty() || cmd.host == "local"
+  if local {
+    if env.local_mode == "bridge" {
+      return .Some(.Bridge { program: "botd", args: ["bridge"] })
+    }
+    let path = socket_path(env.runtime, env.state, env.home)
+    if path.is_empty() { return .None }
+    return .Some(.Unix { path: path })
+  }
+  if !env.route_bin.starts_with("/") { return .None }
+  .Some(.Bridge { program: env.route_bin.clone(), args: ["--host", cmd.host.clone()] })
 }

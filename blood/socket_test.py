@@ -151,10 +151,94 @@ def exercise(root):
         try:
             listener.accept()
         except BlockingIOError:
-            return
-        raise AssertionError("named route reached local socket")
+            pass
+        else:
+            raise AssertionError("named route reached local socket")
+    tcp_remote_and_features(env)
+
+
+def tcp_remote_and_features(env):
+    """Exercise remote TCP + token auth, turn_primed, 3-option Unicode approval, and free-text decision."""
+    tid = "01941234-0abc-7000-8000-555555555555"
+    proj = "01941234-0abc-7000-8000-333333333333"
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        listener.listen()
+        listener.settimeout(4)
+        tcp_env = dict(env, TERM="xterm-256color", COLORTERM="truecolor")
+        with ExitStack() as sockets, terminal(tcp_env, "--host", "nas", "--endpoint", f"tcp://127.0.0.1:{port}",
+                      "--token", "nas-secret-token", "attach", "--thread", tid) as (fd, _):
+            peer = sockets.enter_context(listener.accept()[0])
+            peer.settimeout(4)
+            hello = frame(peer)
+            assert hello["type"] == "hello" and hello.get("token") == "nas-secret-token", hello
+            reply(peer, type="hello", protocol=1, server="nas", role="operator",
+                  log_id=proj, heartbeat_ms=5000)
+            sub = frame(peer)
+            assert sub["body"]["method"] == "subscribe", sub
+            assert frame(peer)["type"] == "credit"
+            thread_obj = dict(
+                id=tid, project=proj, title="Remote Build",
+                turns=[dict(id="u1", state=dict(phase="running"))],
+                items=[],
+                requests=[dict(
+                    id="req1", turn="u1",
+                    details=dict(
+                        kind="approval",
+                        summary="Approve remote build on NAS",
+                        options=[
+                            dict(id="once", label="Allow once"),
+                            dict(id="session", label="Allow session"),
+                            dict(id="always", label="Allow always ✓"),
+                        ],
+                    ),
+                )],
+                decisions=[dict(
+                    id="dec1", state="open",
+                    question="Enter release note",
+                    options=[],
+                )],
+            )
+            reply(peer, type="snapshot", subscription=sub["body"]["subscription"], sequence=1,
+                  body=dict(kind="thread", stream=dict(id=tid, version=1, thread=thread_obj)))
+            reply(peer, type="event", subscription=sub["body"]["subscription"], previous=1, sequence=2,
+                  body=dict(kind="thread", version=2, event=dict(
+                      type="turn_primed", turn="u1", item_count=4, degraded=False)))
+            frame_out = read(fd, b"Memory  4 primed")
+            assert b"Remote Build" in frame_out and b"Pending (2)" in frame_out, frame_out
+            assert b"botui" not in frame_out
+            # Answer 3rd option ("Allow always ✓") via Tab -> 3 -> Enter.
+            os.write(fd, b"\t")
+            read(fd, b"3  Allow always")
+            os.write(fd, b"3")
+            read(fd, b"Confirm  Allow always")
+            os.write(fd, b"\r")
+            ans_req = frame(peer)
+            assert ans_req["body"]["command"]["type"] == "answer_request", ans_req
+            assert ans_req["body"]["command"]["answer"]["option"] == "always", ans_req
+            reply(peer, type="response", id=ans_req["id"], body=dict(kind="outcome", result="accepted", events=1))
+            reply(peer, type="event", subscription=sub["body"]["subscription"], previous=2, sequence=3,
+                  body=dict(kind="thread", version=3, event=dict(
+                      type="request_resolved", turn="u1", request="req1",
+                      resolution=dict(kind="answered", answer=dict(kind="choose", option="always")))))
+            read(fd, b"Enter release note")
+            # Now answer the open free-text agent decision `dec1` via Tab -> text -> Enter.
+            os.write(fd, b"\t")
+            read(fd, b"Free-text answer")
+            os.write(fd, b"Ship Highlands v1\r")
+            txt_req = frame(peer)
+            assert txt_req["body"]["command"]["type"] == "answer_decision", txt_req
+            assert txt_req["body"]["command"]["answer"] == dict(kind="text", text="Ship Highlands v1"), txt_req
+            reply(peer, type="response", id=txt_req["id"], body=dict(kind="outcome", result="accepted", events=1))
+            reply(peer, type="event", subscription=sub["body"]["subscription"], previous=3, sequence=4,
+                  body=dict(kind="thread", version=4, event=dict(
+                      type="decision_answered", decision="dec1",
+                      answer=dict(kind="text", text="Ship Highlands v1"))))
+            read(fd, b"Decision recorded")
 
 
 with tempfile.TemporaryDirectory() as work:
     exercise(Path(work))
-print("Pulse local socket passed")
+print("Pulse local socket + remote TCP passed")

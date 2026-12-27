@@ -58,15 +58,20 @@ def exercise(env, choice, expected, quit_key):
         assert b"\x1b[?u" not in frame and b"\x1b[>31u" not in frame
         if "NO_COLOR" in env:
             assert b"38;2;" not in frame and b"48;2;" not in frame
+            assert b"38;5;" not in frame and b"48;5;" not in frame
+            assert not re.search(rb"\x1b\[(?:[0-9]+;)*(?:3[0-7]|4[0-7]|9[0-7]|10[0-7])[;m]", frame), frame
         elif env.get("COLORTERM") != "truecolor":
             assert b"38;2;" not in frame and b"48;2;" not in frame
         else:
-            assert b"48;2;16;19;22" in frame
-            assert b"38;2;255;101;119" in frame and b"38;2;220;31;58" in frame
+            # Canonical Hudson Highlands dark palette: COL_INK (9,8,13), COL_FIRE (220,31,58), COL_ROSE (255,105,113)
+            assert b"48;2;9;8;13" in frame, frame
+            assert b"38;2;255;105;113" in frame and b"38;2;220;31;58" in frame, frame
+            assert "\u2580".encode() in frame, frame
             os.write(master, b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\")
             light = read(master, b"Request")
-            assert b"48;2;255;255;255" in light and b"38;2;220;31;58" in light, light
-            assert b"38;2;255;101;119" not in light, light
+            # Canonical Hudson Highlands light palette: COL_IVORY (255,243,232), COL_FIRE (220,31,58), COL_CRIMSON (171,19,46)
+            assert b"48;2;255;243;232" in light and b"38;2;220;31;58" in light, light
+            assert b"38;2;171;19;46" in light, light
         resize(slave, 12, 38)
         proc.send_signal(signal.SIGWINCH)
         read(master, b"Tool")
@@ -106,6 +111,8 @@ if __name__ == "__main__":
             (["attach", "--thread", "01941234-0abc-7000-8000-111111111111"], 1, b"Error"),
             (["attach", "--thread", "chief"], 2, b"Usage"),
             (["--host"], 2, b"Usage"),
+            (["--endpoint", "http://bad:80"], 2, b"Usage"),
+            (["--token", "only-token"], 2, b"Usage"),
         ]:
             result = subprocess.run(["pulse", *args], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=4)
             assert result.returncode == code and label in result.stderr, result

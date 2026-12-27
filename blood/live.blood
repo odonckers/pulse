@@ -3,12 +3,32 @@ namespace pulse
 @derive(Copy, std.Eq)
 enum Composer { Editing, Paused, Resuming }
 
+@derive(Copy, std.Eq)
+enum Overlay { None, Bots, Sessions, Projects, Tasks, Output }
+
+struct SwitchTarget {
+  host_alias: str = "",
+  endpoint: Option<botlib.transport.Endpoint> = .None,
+  bot_name: str = "",
+  thread_id: str = "",
+}
+
+struct RemoteHostRequest {
+  alias: str = "",
+  role: str = "remote",
+  endpoint: botlib.transport.Endpoint,
+}
+
 struct Live {
   composer: Composer = .Editing,
   resolutions: u64 = 0,
   cancellations: u64 = 0,
   client: botlib.client.Client,
+  workspace: botlib.client.WorkspaceClient = botlib.client.workspace("local", ""),
+  registry: botlib.hosts.HostRegistry = botlib.hosts.multi_host(),
+  host_alias: str = "local",
   editor: tui.TextInputState,
+  decision_editor: tui.TextInputState = tui.TextInputState.single_line(),
   epoch: u64 = 0,
   server: str = "",
   log_id: str = "",
@@ -18,7 +38,13 @@ struct Live {
   active: bool = true,
   browsing: bool = false,
   history: Anchor = Anchor {},
+  overlay: Overlay = .None,
+  overlay_cursor: u64 = 0,
+  overlay_scroll: u64 = 0,
   review: bool = false,
+  review_index: u64 = 0,
+  review_scroll: u64 = 0,
+  review_text_mode: bool = false,
   choice: u64 = 0,
   displayed_id: str = "",
   displayed_label: str = "",
@@ -28,20 +54,99 @@ struct Live {
   notice: str = "",
   receipt: str = "",
   receipt_epoch: u64 = 0,
+  pending_switch: Option<SwitchTarget> = .None,
+  pending_host_add: Option<RemoteHostRequest> = .None,
+  need_shell_sync: bool = false,
+  shell_wire: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
 fn live(id: str) -> Live {
-  Live { client: botlib.client.open(id), editor: tui.TextInputState.single_line() }
+  live_workspace("local", id)
+}
+
+fn live_workspace(route: str, thread_id: str) -> Live {
+  let alias = if route.is_empty() { "local" } else { route.clone() }
+  let reg = botlib.hosts.multi_host()
+  reg.register(botlib.hosts.HostConfig {
+    alias: alias.clone(),
+    role: "workstation",
+    endpoint: botlib.transport.Endpoint.Unix { path: "/tmp/botd.sock" },
+  })
+  Live {
+    client: botlib.client.open(thread_id),
+    workspace: botlib.client.workspace(alias, thread_id),
+    registry: reg,
+    host_alias: alias,
+    editor: tui.TextInputState.single_line(),
+  }
 }
 
 fn selected(cmd: Command) -> Live {
-  if !cmd.thread.is_empty() { return live(cmd.thread) }
-  let host = if cmd.host.is_empty() { "local" } else { cmd.host.clone() }
+  let host = effective_host_alias(cmd)
+  let ep = if !cmd.endpoint.is_empty() {
+    botlib.transport.parse_endpoint(cmd.endpoint) ?? botlib.transport.Endpoint.Unix { path: "/tmp/botd.sock" }
+  } else {
+    botlib.transport.Endpoint.Unix { path: "/tmp/botd.sock" }
+  }
+  let role = if host == "local" { "workstation" } else { "remote" }
+  if !cmd.thread.is_empty() {
+    let s = if host == "local" && cmd.endpoint.is_empty() {
+      live(cmd.thread)
+    } else {
+      live_workspace(host, cmd.thread)
+    }
+    s.registry.remove(host)
+    s.registry.register(botlib.hosts.HostConfig { alias: host.clone(), role: role, endpoint: ep })
+    return s
+  }
+  let reg = botlib.hosts.multi_host()
+  reg.register(botlib.hosts.HostConfig { alias: host.clone(), role: role, endpoint: ep })
   if cmd.mode == Mode.Sessions || !cmd.session.is_empty() {
-    return Live { client: botlib.client.inventory(host), editor: tui.TextInputState.single_line() }
+    return Live {
+      client: botlib.client.inventory(host),
+      workspace: botlib.client.workspace(host, ""),
+      registry: reg,
+      host_alias: host,
+      editor: tui.TextInputState.single_line(),
+    }
   }
   let bot = if cmd.bot.is_empty() { "chief" } else { cmd.bot.clone() }
-  Live { client: botlib.client.resolve(host, bot), editor: tui.TextInputState.single_line() }
+  Live {
+    client: botlib.client.resolve(host, bot),
+    workspace: botlib.client.workspace(host, ""),
+    registry: reg,
+    host_alias: host,
+    editor: tui.TextInputState.single_line(),
+  }
+}
+
+/// Synchronize `WorkspaceClient` shell & thread projections into `Live` and `HostRegistry`.
+fn sync_workspace_state(mut s: Live) {
+  s.registry.sync_workspace(s.host_alias, s.workspace)
+  if s.workspace.thread.live {
+    s.client = s.workspace.thread.clone()
+  }
+}
+
+/// Synchronize one host's shell `Client` into `HostRegistry` and `Live.workspace.shell`.
+fn sync_shell_client(mut s: Live, alias: str, shell_client: botlib.client.Client) {
+  if alias == s.host_alias && shell_client.live {
+    s.workspace.closed = false
+    s.workspace.host = shell_client.host.clone()
+    s.workspace.shell.live = true
+    s.workspace.shell.closed = false
+    s.workspace.shell.host = shell_client.host.clone()
+    s.workspace.shell.projects = shell_client.projects.clone()
+    s.workspace.shell.bots = shell_client.bots.clone()
+    s.workspace.shell.threads = shell_client.threads.clone()
+    s.workspace.shell.tasks = shell_client.tasks.clone()
+    s.workspace.shell.shell_decisions = shell_client.shell_decisions.clone()
+    s.workspace.shell.agent_decisions = shell_client.agent_decisions.clone()
+    s.workspace.shell.epoch = shell_client.epoch
+    sync_workspace_state(mut s)
+    return
+  }
+  let _ = s.registry.sync_client(alias, shell_client)
 }
 
 fn same_identity(mut s: Live) -> bool {
@@ -64,6 +169,8 @@ fn diagnostic(code: str) -> str {
     "identity_changed" => "Server, role or thread changed. Reopen Pulse.",
     "malformed" => "Invalid bridge response",
     "request_not_open" => "Request is no longer open",
+    "policy_denied" => "Policy denied by daemon",
+    "hop_limit_exceeded" => "Handoff hop limit exceeded",
     _ => clean(code),
   }
 }
@@ -73,7 +180,7 @@ fn interactive(s: Live) -> bool {
 }
 
 fn writable(s: Live) -> bool {
-  interactive(s) && !s.browsing && s.client.host.role == "operator"
+  interactive(s) && !s.browsing && s.overlay == .None && s.client.host.role == "operator"
     && s.client.inflight.is_empty() && s.client.unknown.is_empty()
 }
 
@@ -102,7 +209,7 @@ fn interrupted(c: botlib.client.Client, item: botlib.client.Item) -> bool {
   false
 }
 
-fn line(c: botlib.client.Client, item: botlib.client.Item, mut v: tui.View<Intent>) {
+fn line(c: botlib.client.Client, item: botlib.client.Item, colors: Palette, mut v: tui.View<Intent>) {
   let label = match item.kind {
     "user_message" => "You",
     "assistant_message" | "assistant_text" => "Assistant",
@@ -120,18 +227,29 @@ fn line(c: botlib.client.Client, item: botlib.client.Item, mut v: tui.View<Inten
     "interrupted" => "Interrupted",
     _ => clean(item.status),
   }
+  let fg = match label {
+    "You" => colors.normal,
+    "Assistant" => colors.secondary,
+    "Command" | "Tool" => if item.status == "failed" || item.status == "denied" { colors.err } else { colors.muted },
+    _ => colors.muted,
+  }
   if (label == "Command" || label == "Tool") && !text.is_empty() {
     let heading = if outcome.is_empty() { label.clone() } else { "${label}  ${outcome}" }
-    v.text("${heading}  ${text}", .{ width: .Fill, cut: .Right })
+    v.text("${heading}  ${text}", .{ foreground: fg, width: .Fill, cut: .Right })
   } else if label == "Assistant" && text.ends_with("Cancelled") && text.len() > 9 && interrupted(c, item) {
     let body = std.text.from_utf8_lossy(text[0..text.len() - 9])
-    v.text("Assistant  ${body}  ·  Cancelled", .{ width: .Fill, cut: .Left })
+    v.text("Assistant  ${body}  ·  Cancelled", .{ foreground: fg, width: .Fill, cut: .Left })
   } else if text.is_empty() {
-    if label == "Update" { v.text("Item status  ${outcome}") }
-    else { v.text("${label}  ${outcome}") }
+    if label == "Update" { v.text("Item status  ${outcome}", .{ foreground: fg }) }
+    else { v.text("${label}  ${outcome}", .{ foreground: fg }) }
   } else {
-    v.text("${label}  ${text}", .{ width: .Fill, cut: .Left })
+    v.text("${label}  ${text}", .{ foreground: fg, width: .Fill, cut: .Left })
   }
+}
+
+fn active_pending_index(s: Live) -> u64 {
+  if s.client.pending.is_empty() { return 0u64 }
+  if s.review_index >= s.client.pending.len() { 0u64 } else { s.review_index }
 }
 
 fn status(s: Live) -> str {
@@ -139,8 +257,17 @@ fn status(s: Live) -> str {
   if !s.client.error.is_empty() { return "Error: ${diagnostic(s.client.error)}" }
   if !s.client.inflight.is_empty() { return "Awaiting botd" }
   if !s.client.pending.is_empty() {
-    if !reviewable(s.client.pending[0], s.width) { return "Pending   Review in botui" }
-    if s.review { return "Pending   Choose an option" }
+    let p = s.client.pending[active_pending_index(s)]
+    if !reviewable(p, s.width) { return "Pending   Ambiguous choices" }
+    if s.review {
+      if s.review_text_mode || (p.agent && p.options.is_empty()) {
+        return "Pending   Type answer and press Enter"
+      }
+      return "Pending   Choose an option"
+    }
+    if s.client.pending.len() > 1 {
+      return "Pending (${s.client.pending.len()})   Tab to review"
+    }
     return "Pending   Tab to review"
   }
   if !s.notice.is_empty() { return s.notice.clone() }
@@ -184,10 +311,19 @@ fn turn_status(t: botlib.client.Turn) -> str {
   }
 }
 
-fn activity(c: botlib.client.Client, inline_from: u64, budget: u64, mut v: tui.View<Intent>) {
+fn format_handoff_route(t: botlib.client.Task) -> str {
+  if t.from_bot.is_empty() && t.to_bot.is_empty() { return "" }
+  let src = if t.from_host.is_empty() { clean(t.from_bot) } else { "${clean(t.from_bot)}@${clean(t.from_host)}" }
+  let dst = if t.to_host.is_empty() { clean(t.to_bot) } else { "${clean(t.to_bot)}@${clean(t.to_host)}" }
+  let arrow = if src.is_empty() { "-> ${dst}" } else { "${src} -> ${dst}" }
+  if t.direction.is_empty() { arrow } else { "${arrow} (${clean(t.direction)})" }
+}
+
+fn activity(s: Live, inline_from: u64, budget: u64, colors: Palette, mut v: tui.View<Intent>) {
+  let c = s.client
   let rows: u64 = 1 // Task or interrupt status.
   let turn = ""
-  if c.turns.is_empty() { v.text("Task  Idle") }
+  if c.turns.is_empty() { v.text("Task  Idle", .{ foreground: colors.muted }) }
   else {
     // Turns start in queue order. Keep a running turn ahead of queued followers.
     let index = c.turns.len() - 1
@@ -201,32 +337,74 @@ fn activity(c: botlib.client.Client, inline_from: u64, budget: u64, mut v: tui.V
     let t = c.turns[index]
     turn = t.id.clone()
     let outcome = turn_status(t)
-    if t.phase == "settled" || t.phase == "cancelled" { v.text("Task  Idle") }
-    else if t.interrupted && outcome.is_empty() { v.text("Interrupt requested") }
-    else { v.text("Task  ${clean(t.phase)}", .{ bold: true }) }
-    if !outcome.is_empty() { v.text(outcome, .{ bold: true }); rows += 1 }
+    if t.phase == "settled" || t.phase == "cancelled" { v.text("Task  Idle", .{ foreground: colors.muted }) }
+    else if t.interrupted && outcome.is_empty() { v.text("Interrupt requested", .{ foreground: colors.warn, bold: true }) }
+    else { v.text("Task  ${clean(t.phase)}", .{ foreground: colors.normal, bold: true }) }
+    if !outcome.is_empty() { v.text(outcome, .{ foreground: colors.ink, bold: true }); rows += 1 }
     if !turn.is_empty() && c.pending.is_empty() {
       let answer = resolution(c, turn)
-      if !answer.is_empty() { v.text(answer); rows += 1 }
+      if !answer.is_empty() { v.text(answer, .{ foreground: colors.ok }); rows += 1 }
     }
+  }
+  if rows >= budget { return }
+  if c.last_priming is .Some(priming) {
+    if priming.degraded {
+      let warn = if priming.warning.is_empty() {
+        "Memory  degraded"
+      } else {
+        "Memory  degraded: ${clean(priming.warning)}"
+      }
+      v.text(warn, .{ foreground: colors.warn, width: .Fill, cut: .Right })
+    } else {
+      v.text("Memory  ${priming.item_count} primed", .{ foreground: colors.ok, width: .Fill, cut: .Right })
+    }
+    rows += 1
   }
   if rows >= budget { return }
   if !c.tasks.is_empty() {
     let task = c.tasks[c.tasks.len() - 1]
-    v.text("${clean(task.phase)}  ${clean(task.title)}", .{ bold: true })
+    v.text("${clean(task.phase)}  ${clean(task.title)}", .{ foreground: colors.normal, bold: true, width: .Fill, cut: .Right })
     rows += 1
+    let route = format_handoff_route(task)
+    if !route.is_empty() && rows < budget {
+      v.text(route, .{ foreground: colors.muted, width: .Fill, cut: .Right })
+      rows += 1
+    }
   }
   if rows >= budget { return }
   let i = c.items.len()
+  let showed_item = false
   while i > 0 {
     i -= 1
     let item = c.items[i]
     if !turn.is_empty() && item.turn != turn { continue }
     if item.kind == "command" || item.kind == "tool" {
       // In a single column the transcript may already show this exact row.
-      if i < inline_from { line(c, item, mut v) }
-      return
+      if i < inline_from {
+        line(c, item, colors, mut v)
+        rows += 1
+        showed_item = true
+      }
+      break
     }
+  }
+  if rows >= budget { return }
+  // Show multi-host & global decision counts when the activity rail has room.
+  let bots = s.registry.federated_bots()
+  let hosts_total = s.registry.hosts.len()
+  if !bots.is_empty() || hosts_total > 1 {
+    let up = s.registry.connected_count()
+    v.text("Hosts  ${up}/${hosts_total} · ${bots.len()} bots", .{ foreground: colors.muted, width: .Fill, cut: .Right })
+    rows += 1
+  }
+  if rows >= budget { return }
+  let global_dec = s.registry.pending_decision_count()
+  if global_dec > 0 {
+    v.text("Approvals  ${global_dec} open", .{ foreground: colors.warn, width: .Fill, cut: .Right })
+    rows += 1
+  }
+  if rows < budget && !showed_item && (c.usage.input_tokens > 0 || c.usage.output_tokens > 0) {
+    v.text("Tokens  ${c.usage.input_tokens}/${c.usage.output_tokens}", .{ foreground: colors.muted, width: .Fill, cut: .Right })
   }
 }
 
@@ -256,9 +434,16 @@ fn page_start(s: Live, tail: u64) -> u64 {
   tail
 }
 
+fn transcript_limit(height: u16) -> u64 {
+  let divider_rows = if height >= 16u16 { 1u64 } else { 0u64 }
+  let base = 9u64 + divider_rows
+  if height.to_u64() > base { height.to_u64() - base } else { 1u64 }
+}
+
 // Hold the first visible item steady while new messages arrive.
 fn browse(mut s: Live, code: u32, mods: u8) -> bool {
-  if s.review || mods != 0 || (code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN && code != terminal.KEY_ESCAPE) {
+  if s.review || s.overlay != .None || mods != 0
+    || (code != terminal.KEY_PAGE_UP && code != terminal.KEY_PAGE_DOWN && code != terminal.KEY_ESCAPE) {
     return s.browsing
   }
   if code == terminal.KEY_ESCAPE {
@@ -267,7 +452,7 @@ fn browse(mut s: Live, code: u32, mods: u8) -> bool {
     s.history = Anchor {}
     return browsing
   }
-  let limit = s.height.to_u64() - 9
+  let limit = transcript_limit(s.height)
   let count = s.client.items.len() + s.client.streaming.len()
   let tail = if count > limit { count - limit } else { 0u64 }
   let start = page_start(s, tail)
@@ -287,7 +472,162 @@ fn pause_draft(mut s: Live) {
 fn invalidate_review(mut s: Live) {
   if s.review { s.composer = .Paused }
   s.review = false
+  s.review_text_mode = false
+  s.review_scroll = 0
   s.choice = 0
+}
+
+fn utf8_char_len(b: u8) -> u64 {
+  if b < 0x80u8 { 1u64 }
+  else if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+  else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+  else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+  else { 1u64 }
+}
+
+/// Wrap text cleanly on UTF-8 codepoint boundaries to at most `max_cols` characters per line.
+fn wrap_lines(text: str, max_cols: u64) -> Vec<str> {
+  let out: Vec<str> = []
+  let limit = if max_cols < 8u64 { 8u64 } else { max_cols }
+  let raw_lines = text.split("\n")
+  for raw in raw_lines {
+    let cleaned = clean(raw)
+    if cleaned.is_empty() {
+      out.push("")
+      continue
+    }
+    let start = 0u64
+    let cols = 0u64
+    let pos = 0u64
+    let last_space = 0u64
+    let has_space = false
+    while pos < cleaned.len() {
+      let step = utf8_char_len(cleaned.byte(pos))
+      let next = if pos + step <= cleaned.len() { pos + step } else { cleaned.len() }
+      if cleaned.byte(pos) == ' ' {
+        last_space = pos
+        has_space = true
+      }
+      cols += 1
+      if cols >= limit && next < cleaned.len() {
+        let cut = if has_space && last_space > start { last_space } else { next }
+        out.push(std.text.from_utf8_lossy(cleaned[start..cut]))
+        start = if cut == last_space && cut < cleaned.len() && cleaned.byte(cut) == ' ' { cut + 1 } else { cut }
+        pos = start
+        cols = 0
+        has_space = false
+      } else {
+        pos = next
+      }
+    }
+    if start < cleaned.len() {
+      out.push(std.text.from_utf8_lossy(cleaned[start..cleaned.len()]))
+    }
+  }
+  if out.is_empty() { out.push("") }
+  out
+}
+
+fn draw_review(mut s: Live, target: str, colors: Palette, mut v: tui.View<Intent>) {
+  let width = v.width()
+  let height = v.height()
+  let inner: u64 = if width > 2u16 { width.to_u64() - 2u64 } else { width.to_u64() }
+  let idx = active_pending_index(s)
+  let request = s.client.pending[idx]
+  let paper = colors.paper
+  let ink = colors.ink
+  let normal = colors.normal
+  let total_pending = s.client.pending.len()
+  let badge = if total_pending > 1 { "Review ${idx + 1}/${total_pending}" } else { "Review" }
+  v.col(tui.Box { width: .Fill, height: .Fill, background: paper, padding: .x(1) }) { mut v =>
+    masthead_badge(target, badge, width, colors, mut v)
+    if height >= 16u16 {
+      dither_divider(1u32, inner.to_u16(), colors, mut v)
+    }
+    let summary_lines = wrap_lines("Request  ${clean(request.summary)}", inner)
+    let is_free_text = s.review_text_mode || (request.agent && request.options.is_empty())
+    if !reviewable(request, width) {
+      for sl in summary_lines {
+        v.text(sl, .{ foreground: ink, bold: true })
+      }
+      v.text("Read only   Cannot show choices", .{ foreground: colors.err, bold: true })
+      v.text("Check options with the operator", .{ foreground: colors.muted })
+      v.text(if s.active { "Esc back   ^Q quit" } else { "Inactive   ^Q quit" }, .{ foreground: colors.muted })
+    } else if is_free_text {
+      let max_sum = if height >= 14u16 { 4u64 } else { 2u64 }
+      let sum_start = if s.review_scroll < summary_lines.len() { s.review_scroll } else { 0u64 }
+      let shown = 0u64
+      for li in sum_start..summary_lines.len() {
+        if shown >= max_sum { break }
+        v.text(summary_lines[li], .{ foreground: ink, bold: true })
+        shown += 1
+      }
+      v.text("Free-text answer", .{ foreground: colors.ok, bold: true })
+      tui.text_input(mut v, "decision_text", mut s.decision_editor, "Type answer and press Enter", .{ background: paper, foreground: normal, placeholder_color: colors.muted })
+      let footer = if !request.options.is_empty() {
+        "Enter submit   Esc choices   ^Q quit"
+      } else {
+        "Enter submit   Esc back   ^Q quit"
+      }
+      v.text(if s.active { footer } else { "Inactive   ^Q quit" }, .{ foreground: colors.muted })
+    } else if s.choice > 0 && s.choice <= request.options.len() {
+      let option = request.options[s.choice - 1]
+      let max_sum = if height >= 14u16 { 4u64 } else { 1u64 }
+      let shown = 0u64
+      for sl in summary_lines {
+        if shown >= max_sum { break }
+        v.text(sl, .{ foreground: ink, bold: true })
+        shown += 1
+      }
+      v.text("Confirm  ${clean(option.label)}", .{ foreground: normal, reverse: true, bold: true, width: .Fill, cut: .Right })
+      v.text("ID  ${clean(option.id)}", .{ foreground: colors.muted, width: .Fill, cut: .Right })
+      v.text("Enter confirms   Esc back", .{ foreground: colors.muted })
+      s.displayed_request = request.id.clone()
+      s.displayed_id = option.id.clone()
+      s.displayed_label = option.label.clone()
+    } else {
+      // Build scrollable body lines (summary + options with IDs) so long approvals & >2 options fit any height.
+      let rows_text: Vec<str> = []
+      let rows_kind: Vec<u8> = [] // 0=summary, 1=option, 2=id
+      for sl in summary_lines {
+        rows_text.push(sl.clone())
+        rows_kind.push(0u8)
+      }
+      for i in 0..request.options.len() {
+        let option = request.options[i]
+        let opt_lines = wrap_lines("${i + 1}  ${clean(option.label)}", inner)
+        for ol in opt_lines {
+          rows_text.push(ol.clone())
+          rows_kind.push(1u8)
+        }
+        let id_lines = wrap_lines("ID  ${clean(option.id)}", inner)
+        for il in id_lines {
+          rows_text.push(il.clone())
+          rows_kind.push(2u8)
+        }
+      }
+      let chrome = if height >= 16u16 { 4u64 } else { 3u64 }
+      let body_budget = if height.to_u64() > chrome { height.to_u64() - chrome } else { 3u64 }
+      let max_scroll = if rows_text.len() > body_budget { rows_text.len() - body_budget } else { 0u64 }
+      let scroll = if s.review_scroll > max_scroll { max_scroll } else { s.review_scroll }
+      s.review_scroll = scroll
+      v.text(if s.active { "Pending   Choose an option" } else { "Pending   Inactive" }, .{ foreground: colors.muted })
+      let end = if scroll + body_budget < rows_text.len() { scroll + body_budget } else { rows_text.len() }
+      for ri in scroll..end {
+        let rk = rows_kind[ri]
+        if rk == 0u8 {
+          v.text(rows_text[ri], .{ foreground: ink, bold: true })
+        } else if rk == 1u8 {
+          v.text(rows_text[ri], .{ foreground: normal, bold: true })
+        } else {
+          v.text(rows_text[ri], .{ foreground: colors.muted })
+        }
+      }
+      let extra = if request.agent { "t text  " } else { "" }
+      let scroll_hint = if max_scroll > 0 { "PgUp/Dn  " } else { "" }
+      v.text(if s.active { "${extra}${scroll_hint}Esc back   ^Q quit" } else { "^Q quit" }, .{ foreground: colors.muted })
+    }
+  }
 }
 
 fn thread(mut s: Live, mut v: tui.View<Intent>) {
@@ -315,17 +655,18 @@ fn thread(mut s: Live, mut v: tui.View<Intent>) {
   s.width = width
   s.height = height
   s.epoch = s.client.epoch
+  let colors = palette(v.theme())
   if width < 34 || height < 10 {
     v.text("Resize to 34x10   ^Q quit")
     return
   }
   if !s.client.live {
-    if s.bound.is_empty() { v.text("Pulse  Connecting   ^Q quit") }
-    else { v.text("Pulse  Reconnecting   ^Q quit") }
+    let label = if s.bound.is_empty() { "Pulse  Connecting   ^Q quit" } else { "Pulse  Reconnecting   ^Q quit" }
+    dither_welcome(label, "Host: ${clean(s.host_alias)}", width, height, colors, mut v)
     return
   }
   if !s.client.exists {
-    v.text("Waiting for thread   ^Q quit")
+    dither_welcome("Waiting for thread   ^Q quit", "Host: ${clean(s.host_alias)}", width, height, colors, mut v)
     return
   }
   let wide = width >= 80
@@ -333,108 +674,182 @@ fn thread(mut s: Live, mut v: tui.View<Intent>) {
     .Some(t) => "${clean(t.route)} / ${clean(t.name)}",
     .None => "${clean(s.client.host.server)} / ${s.client.thread}",
   }
-  let colors = palette(v.theme())
+  if s.overlay != .None {
+    draw_overlay(mut s, target, colors, mut v)
+    return
+  }
+  if s.review && !s.client.pending.is_empty() {
+    draw_review(mut s, target, colors, mut v)
+    return
+  }
   let paper = colors.paper
   let ink = colors.ink
   let normal = colors.normal
-  if s.review && !s.client.pending.is_empty() {
-    v.col(tui.Box { width: .Fill, height: .Fill, background: paper, padding: .x(1) }) { mut v =>
-      masthead(target, colors, mut v)
-      let request = s.client.pending[0]
-      v.text("Request  ${clean(request.summary)}", .{ foreground: ink, bold: true })
-      if !reviewable(request, width) {
-        v.text("Read only   Cannot show choices", .{ bold: true })
-        v.text("Check options with the operator")
-        v.text(if s.active { "Esc back   ^Q quit" } else { "Inactive   ^Q quit" })
-      } else if s.choice > 0 && s.choice <= request.options.len() {
-        let option = request.options[s.choice - 1]
-        v.text("Confirm  ${option.label}", .{ reverse: true, bold: true })
-        v.text("ID  ${option.id}")
-        v.text("Enter confirms   Esc back")
-        s.displayed_request = request.id.clone()
-        s.displayed_id = option.id.clone()
-        s.displayed_label = option.label.clone()
-      } else {
-        v.text(if s.active { "Pending   Choose an option" } else { "Pending   Inactive" })
-        for i in 0..request.options.len() {
-          let option = request.options[i]
-          v.text("${i + 1}  ${option.label}", .{ bold: true })
-          v.text("ID  ${option.id}")
-        }
-        v.text(if s.active { "Esc back   ^Q quit" } else { "^Q quit" })
-      }
-    }
-    return
-  }
+  let inner: u16 = if width > 2u16 { width - 2u16 } else { width }
+  let rail_width: u16 = if width >= 112u16 { 30u16 } else { 26u16 }
+  let divider_rows: u64 = if height >= 16u16 { 1u64 } else { 0u64 }
   v.col(tui.Box { width: .Fill, height: .Fill, background: paper, padding: .x(1) }) { mut v =>
     masthead(target, colors, mut v)
-    v.text(clean(s.client.title), .{ bold: true })
+    if height >= 16u16 {
+      dither_divider(1u32, inner, colors, mut v)
+    }
+    let meta = ""
+    if !s.client.model.is_empty() && width >= 64u16 { meta = clean(s.client.model) }
+    if s.client.archived { meta = if meta.is_empty() { "archived" } else { "${meta} · archived" } }
+    if meta.is_empty() {
+      v.text(clean(s.client.title), .{ foreground: normal, bold: true })
+    } else {
+      dither_banner(s.client.title, meta, 2u32, width, DitherRamp.Surface, colors, mut v)
+    }
     let count = s.client.items.len() + s.client.streaming.len()
-    // Two header rows and three footer rows. Reserve the pending request
-    // separately so inline activity never displaces the latest reply.
-    let available = height.to_u64() - 5 - (if s.client.pending.is_empty() { 0u64 } else { 1u64 })
-    let limit = height.to_u64() - 9
+    // Two header rows (+ optional 1-row divider) and three footer rows. Reserve the pending
+    // request separately so inline activity never displaces the latest reply.
+    let reserved = 5u64 + divider_rows + (if s.client.pending.is_empty() { 0u64 } else { 1u64 })
+    let available = if height.to_u64() > reserved { height.to_u64() - reserved } else { 1u64 }
+    let limit = transcript_limit(height)
     let tail = if count > limit { count - limit } else { 0u64 }
     let start = page_start(s, tail)
     let end = if start < tail { start + limit } else { count }
     v.row(tui.Box { width: .Fill, height: .Fill }) { mut v =>
       v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
-        for i in start..end {
-          if i < s.client.items.len() { line(s.client, s.client.items[i], mut v) }
-          else { line(s.client, s.client.streaming[i - s.client.items.len()], mut v) }
+        if count == 0 && height >= 16u16 {
+          v.text("Ready — type a message or /help", .{ foreground: colors.muted })
+          v.text("^B bots  ^S sessions  ^P projects  ^T tasks  ^O output", .{ foreground: colors.muted })
+        } else {
+          for i in start..end {
+            if i < s.client.items.len() { line(s.client, s.client.items[i], colors, mut v) }
+            else { line(s.client, s.client.streaming[i - s.client.items.len()], colors, mut v) }
+          }
         }
       }
       if wide {
-        v.col(tui.Box { width: .fixed(26) }) { mut v => activity(s.client, s.client.items.len(), available, mut v) }
+        v.col(tui.Box { width: .fixed(rail_width) }) { mut v => activity(s, s.client.items.len(), available, colors, mut v) }
       }
     }
-    if !wide { activity(s.client, start, available - (end - start), mut v) }
+    if !wide {
+      let used_transcript = end - start
+      let inline_budget = if available > used_transcript { available - used_transcript } else { 1u64 }
+      activity(s, start, inline_budget, colors, mut v)
+    }
     if !s.client.pending.is_empty() {
-      v.text("Request  ${clean(s.client.pending[0].summary)}", .{ foreground: ink, bold: true })
+      let p = s.client.pending[active_pending_index(s)]
+      v.text("Request  ${clean(p.summary)}", .{ foreground: ink, bold: true, width: .Fill, cut: .Right })
     }
     v.text(status(s), .{ foreground: ink })
     if s.browsing {
-      if count == 0 { v.text("History  Empty") }
-      else { v.text("History  ${start + 1}-${end} of ${count}", .{ bold: true }) }
-      v.text("PgUp/PgDn   Esc live   ^Q quit")
+      if count == 0 { v.text("History  Empty", .{ foreground: colors.muted }) }
+      else { v.text("History  ${start + 1}-${end} of ${count}", .{ foreground: normal, bold: true }) }
+      v.text("PgUp/PgDn   Esc live   ^Q quit", .{ foreground: colors.muted })
       return
     }
-    tui.text_input(mut v, "message", mut s.editor, "Write a message", .{ background: paper, foreground: normal, placeholder_color: normal })
-    if s.composer == .Paused { v.text("Paused   Esc resume   ^Q quit", .{ bold: true }) }
-    else if width < 39 { v.text("Enter send Tab review ^K ^Q quit") }
-    else if width >= 55 && tail > 0 { v.text("Enter send Tab review PgUp history ^K stop ^Q quit") }
-    else { v.text("Enter send Tab review ^K stop ^Q quit") }
+    tui.text_input(mut v, "message", mut s.editor, "Write a message", .{ background: paper, foreground: normal, placeholder_color: colors.muted })
+    if s.composer == .Paused { v.text("Paused   Esc resume   ^Q quit", .{ foreground: colors.warn, bold: true }) }
+    else if width < 39 { v.text("Enter send Tab review ^K ^Q quit", .{ foreground: colors.muted }) }
+    else if width >= 88 { v.text("Enter send  Tab review  ^B bots  ^S sess  ^P proj  ^T tasks  ^O out  ^K stop  ^Q quit", .{ foreground: colors.muted }) }
+    else if width >= 55 && tail > 0 { v.text("Enter send Tab review PgUp history ^K stop ^Q quit", .{ foreground: colors.muted }) }
+    else { v.text("Enter send Tab review ^K stop ^Q quit", .{ foreground: colors.muted }) }
   }
 }
 
-// Compare labels conservatively. Only the original option ID is sent to botlib.
+/// Detect BiDi overrides/isolates, zero-width spoofing codepoints, and terminal control hazards.
+fn has_zero_width_or_bidi(text: str) -> bool {
+  if terminal.has_term_hazard(text) { return true }
+  let n = text.len()
+  let i = 0u64
+  while i < n {
+    let b0 = text.byte(i)
+    if b0 < 32u8 || b0 == 127u8 { return true }
+    // UTF-8 3-byte sequences:
+    // U+200B..U+200F = E2 80 8B..8F
+    // U+202A..U+202E = E2 80 AA..AE
+    // U+2066..U+2069 = E2 81 A6..A9
+    // U+FEFF         = EF BB BF
+    if b0 == 0xE2u8 && i + 2 < n {
+      let b1 = text.byte(i + 1)
+      let b2 = text.byte(i + 2)
+      if b1 == 0x80u8 && ((b2 >= 0x8Bu8 && b2 <= 0x8Fu8) || (b2 >= 0xAAu8 && b2 <= 0xAEu8)) {
+        return true
+      }
+      if b1 == 0x81u8 && b2 >= 0xA6u8 && b2 <= 0xA9u8 {
+        return true
+      }
+    }
+    if b0 == 0xEFu8 && i + 2 < n && text.byte(i + 1) == 0xBBu8 && text.byte(i + 2) == 0xBFu8 {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
+/// Normalize safe ASCII + Unicode labels for ambiguity/duplicate detection.
+/// Supports full printable Unicode labels while catching case/punctuation/homoglyph spoofing.
 fn visible_label(label: str) -> str {
-  if label.trim() != label || label.contains("  ") { return "" }
+  if label.is_empty() || label.trim() != label || label.contains("  ") || has_zero_width_or_bidi(label) {
+    return ""
+  }
   let out = std.bytes.Bytes.new()
-  for i in 0..label.len() {
+  let n = label.len()
+  let i = 0u64
+  while i < n {
     let b = label.byte(i)
-    if b < 32 || b > 126 { return "" }
-    if b >= 'A' && b <= 'Z' { b += 32 }
-    if b == '0' { b = 'o' }
-    if b == '1' || b == 'i' { b = 'l' }
-    if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push_byte(b) }
+    // Fold Greek omicron U+03BF (CE BF) and Cyrillic small o U+043E (D0 BE) to 'o' for anti-spoof comparison.
+    if b == 0xCEu8 && i + 1 < n && label.byte(i + 1) == 0xBFu8 {
+      out.push_byte('o')
+      i += 2
+      continue
+    }
+    if b == 0xD0u8 && i + 1 < n && label.byte(i + 1) == 0xBEu8 {
+      out.push_byte('o')
+      i += 2
+      continue
+    }
+    if b < 0x80u8 {
+      let ch = b
+      if ch >= 'A' && ch <= 'Z' { ch += 32 }
+      if ch == '0' { ch = 'o' }
+      if ch == '1' || ch == 'i' { ch = 'l' }
+      if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+        out.push_byte(ch)
+      }
+      i += 1
+    } else {
+      // Preserve full safe non-ASCII Unicode bytes!
+      let step = utf8_char_len(b)
+      let end = if i + step <= n { i + step } else { n }
+      for k in i..end { out.push_byte(label.byte(k)) }
+      i = end
+    }
   }
   std.bytes.Bytes.into_str_lossy(move out)
 }
 
-fn reviewable(p: botlib.client.Pending, width: u16) -> bool {
-  if p.id.trim().is_empty() || p.options.is_empty() || p.options.len() > 2 || p.summary.trim().is_empty()
-    || terminal.has_term_hazard(p.summary) || p.summary.len() + 11 > width.to_u64() { return false }
-  let previous = ""
-  let previous_id = ""
+/// True when a pending approval or agent decision can be safely reviewed in Pulse.
+/// Supports >2 options, full safe Unicode labels, long wrapped summaries/labels, and
+/// free-text agent decisions (when `p.agent && p.options.is_empty()`).
+fn reviewable(p: botlib.client.Pending, _width: u16) -> bool {
+  if p.id.trim().is_empty() || has_zero_width_or_bidi(p.id)
+    || p.summary.trim().is_empty() || has_zero_width_or_bidi(p.summary) {
+    return false
+  }
+  if p.options.is_empty() {
+    return p.agent
+  }
+  let seen_ids: Vec<str> = []
+  let seen_labels: Vec<str> = []
   for option in p.options {
-    if option.label.len() + 11 > width.to_u64() || option.id.len() + 6 > width.to_u64() { return false }
-    let id = visible_label(option.id)
-    if id.is_empty() || id == previous_id { return false }
-    previous_id = id
-    let visible = visible_label(option.label)
-    if visible.is_empty() || visible == previous { return false }
-    previous = visible
+    let norm_id = visible_label(option.id)
+    if norm_id.is_empty() { return false }
+    for existing_id in seen_ids {
+      if existing_id == norm_id { return false }
+    }
+    seen_ids.push(norm_id)
+    let norm_label = visible_label(option.label)
+    if norm_label.is_empty() { return false }
+    for existing_label in seen_labels {
+      if existing_label == norm_label { return false }
+    }
+    seen_labels.push(norm_label)
   }
   true
 }
