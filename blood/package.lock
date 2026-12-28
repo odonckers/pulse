@@ -12,8 +12,8 @@ Lock {
       name: "botlib"
       url: "https://github.com/odonckers/botlib.git"
       version: "0.1.0"
-      commit: "25fdb1ce3d70da1cd2a3e3c306247f80291199ff"
-      hash: "blake3:1fb9a2b1cdb56cac0e24ea8d24a76d06f25f94bc7393c1aee59b2452b940ad42"
+      commit: "5c0dd00d0d784d07d3eeac071112cefe0af04436"
+      hash: "blake3:6948759eb79c586c2b8ad91046bb6639fc1a97301c44377d7fc0846fe6adf2ce"
       caps: [.Process]
       allow_ffi: true
     }

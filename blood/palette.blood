@@ -44,20 +44,20 @@ fn palette(theme: tui.Theme) -> Palette {
   let h = botlib.highlands.theme()
   if theme.mode is .Light {
     return Palette {
-      paper: tui.Color.hex(botlib.highlands.COL_IVORY),
-      surface: tui.Color.hex(botlib.highlands.COL_SNOW),
-      elevated: tui.Color.hex(botlib.highlands.COL_PALE),
-      selected: tui.Color.hex(botlib.highlands.COL_WARM),
-      border: tui.Color.hex(botlib.highlands.COL_ROSE),
-      border_active: tui.Color.hex(botlib.highlands.COL_CLAY),
-      normal: tui.Color.hex(botlib.highlands.COL_INK),
-      secondary: tui.Color.hex(botlib.highlands.COL_RIDGE_DARK),
-      muted: tui.Color.hex(botlib.highlands.COL_WINE),
+      paper: tui.Color.hex(0xf7f8fau32),
+      surface: tui.Color.hex(0xffffffu32),
+      elevated: tui.Color.hex(0xeef0f4u32),
+      selected: tui.Color.hex(0xe2e6eeu32),
+      border: tui.Color.hex(0xd0d5dfu32),
+      border_active: tui.Color.hex(0x98a2b3u32),
+      normal: tui.Color.hex(0x14161au32),
+      secondary: tui.Color.hex(0x3a404cu32),
+      muted: tui.Color.hex(0x646b7au32),
       accent: tui.Color.hex(h.accent_primary),
       accent_bright: tui.Color.hex(botlib.highlands.COL_CRIMSON),
-      ink: tui.Color.hex(botlib.highlands.COL_CRIMSON),
-      ok: tui.Color.hex(botlib.highlands.COL_WINE),
-      warn: tui.Color.hex(h.accent_primary),
+      ink: tui.Color.hex(0x14161au32),
+      ok: tui.Color.hex(0x1e8e5au32),
+      warn: tui.Color.hex(0xb7791fu32),
       err: tui.Color.hex(botlib.highlands.COL_CRIMSON),
       depth: theme.depth,
       light: true,
@@ -75,7 +75,7 @@ fn palette(theme: tui.Theme) -> Palette {
     muted: tui.Color.hex(h.text_muted),
     accent: tui.Color.hex(h.accent_primary),
     accent_bright: tui.Color.hex(h.accent_bright),
-    ink: tui.Color.hex(h.accent_soft),
+    ink: tui.Color.hex(h.text_primary),
     ok: tui.Color.hex(h.status_ok),
     warn: tui.Color.hex(h.status_warn),
     err: tui.Color.hex(h.status_err),
@@ -98,8 +98,9 @@ fn masthead_badge(target: str, badge: str, width: u16, colors: Palette, mut v: t
       v.span("  ${clean_badge}", .{ foreground: colors.ok, background: colors.paper })
     }
     if tail >= 4u16 {
+      let accent_w: u16 = if tail > 18u16 { 18u16 } else { tail }
       v.span("  ", .{ foreground: colors.normal, background: colors.paper })
-      emit_dither_spans(0u32, tail, DitherRamp.Crimson, colors, true, mut v)
+      emit_dither_spans(0u32, accent_w, DitherRamp.NativeAccent, colors, false, mut v)
     }
   }
 }

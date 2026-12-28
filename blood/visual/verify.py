@@ -72,12 +72,12 @@ def palette(screen, mode):
                 assert c.bg is None or c.bg.startswith("ansi:"), c
         return
     light = mode == "light"
-    # Canonical Hudson Highlands palette from botlib.highlands:
-    # Dark: COL_INK=09080d, COL_IVORY=fff3e8, COL_FIRE=dc1f3a, COL_ROSE=ff6971
-    # Light: COL_IVORY=fff3e8, COL_INK=09080d, COL_FIRE=dc1f3a, COL_CRIMSON=ab132e
-    paper = "fff3e8" if light else "09080d"
-    ink = "ab132e" if light else "ff6971"
-    normal = "09080d" if light else "fff3e8"
+    # Native neutral chrome + Hudson Highlands accent:
+    # Dark: COL_NATIVE_BG=111214, COL_NATIVE_TEXT=f2f3f5, COL_FIRE=dc1f3a
+    # Light: paper=f7f8fa, text=14161a, COL_FIRE=dc1f3a
+    paper = "f7f8fa" if light else "111214"
+    ink = "14161a" if light else "f2f3f5"
+    normal = "14161a" if light else "f2f3f5"
     for cells, color, minimum in [(mark[:2], normal, 4.5), (mark[2:3], "dc1f3a", 3),
                                   (mark[4:] + request, ink, 4.5)]:
         assert all((c.fg, c.bg) == (color, paper) and not c.reverse for c in cells), (cells, color, paper)

@@ -54,10 +54,10 @@ test "truecolor highlands palette uses canonical botlib.highlands hex colors at 
     let app = tui.TestApp.new<Intent>(dims.0, dims.1)
     app.draw { mut v => thread(mut s, mut v) }
     let ansi = app.ansi_str()
-    // COL_INK = 0x09080d (9;8;13), COL_FIRE = 0xdc1f3a (220;31;58), COL_ROSE = 0xff6971 (255;105;113)
-    assert ansi.contains("48;2;9;8;13")
+    // COL_NATIVE_BG = 0x111214 (17;18;20), COL_FIRE = 0xdc1f3a (220;31;58), COL_NATIVE_TEXT = 0xf2f3f5 (242;243;245)
+    assert ansi.contains("48;2;17;18;20")
     assert ansi.contains("38;2;220;31;58")
-    assert ansi.contains("38;2;255;105;113")
+    assert ansi.contains("38;2;242;243;245")
     assert app.contains("▀")
     assert app.contains("Highlands Live")
   }
@@ -70,7 +70,7 @@ test "c16 and c256 highlands rendering produces clean deterministic fallback" {
   let c16_caps = terminal.caps_for_env("vt100", "", .None, .None, false)
   assert c16_caps.color == terminal.ColorDepth.C16
   let pal_c256 = palette(tui.Theme.dark(terminal.ColorDepth.C256))
-  assert pal_c256.paper == tui.Color.hex(botlib.highlands.COL_INK)
+  assert pal_c256.paper == tui.Color.hex(botlib.highlands.COL_NATIVE_BG)
   assert pal_c256.accent == tui.Color.hex(botlib.highlands.COL_FIRE)
   let pal_c16 = palette(tui.Theme.dark(terminal.ColorDepth.C16))
   assert pal_c16.paper == tui.Color.default()

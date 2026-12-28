@@ -7,6 +7,7 @@ enum DitherRamp {
   Crimson,
   Surface,
   Water,
+  NativeAccent,
 }
 
 fn color_mode(depth: terminal.ColorDepth) -> botlib.highlands.ColorMode {
@@ -24,6 +25,7 @@ fn dither_stops(ramp: DitherRamp) -> Vec<u32> {
     .Crimson => botlib.highlands.ramp_crimson(),
     .Surface => botlib.highlands.ramp_surface(),
     .Water => botlib.highlands.ramp_water(),
+    .NativeAccent => botlib.highlands.ramp_native_accent(),
   }
 }
 

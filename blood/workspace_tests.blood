@@ -33,7 +33,7 @@ test "monochrome request and error snapshot" {
   s.notice = "Error: access revoked"
   let app = tui.TestApp.new_mono<Intent>(40, 12)
   app.draw { mut v => draw(mut s, mut v) }
-  assert app.text() == " [|_ Pulse / chief   FIXTURE  █▓▓▒▒░░\n\n You    Summarize the field notes.\n Chief  I need to read the local file.\n\n\n Task  1/2  Inspect notes\n Tool  read notes.txt\n Request  Allow file access?\n Error: access revoked\n Write a message\n Enter send Tab review ^K stop ^Q quit"
+  assert app.text() == " [|_ Pulse / chief   FIXTURE    ░░▒▒▓▓█\n\n You    Summarize the field notes.\n Chief  I need to read the local file.\n\n\n Task  1/2  Inspect notes\n Tool  read notes.txt\n Request  Allow file access?\n Error: access revoked\n Write a message\n Enter send Tab review ^K stop ^Q quit"
 }
 
 test "focusing out disarms a decision" {
