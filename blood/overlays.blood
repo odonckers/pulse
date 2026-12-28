@@ -1,0 +1,746 @@
+namespace pulse
+
+fn open_overlay(mut s: Live, kind: Overlay) {
+  s.overlay = kind
+  s.overlay_cursor = 0
+  s.overlay_scroll = 0
+  s.review = false
+  s.review_text_mode = false
+  s.choice = 0
+  s.browsing = false
+  if kind == .Bots || kind == .Sessions || kind == .Projects || kind == .Tasks {
+    s.need_shell_sync = true
+  }
+}
+
+fn close_overlay(mut s: Live) {
+  s.overlay = .None
+  s.overlay_cursor = 0
+  s.overlay_scroll = 0
+}
+
+fn all_threads_snapshot(s: Live) -> Vec<(str, botlib.client.Thread)> {
+  let out: Vec<(str, botlib.client.Thread)> = []
+  for h in s.registry.hosts {
+    for t in h.threads {
+      out.push((h.alias.clone(), t.clone()))
+    }
+  }
+  if out.is_empty() {
+    for t in s.workspace.shell.threads {
+      out.push((s.host_alias.clone(), t.clone()))
+    }
+  }
+  out
+}
+
+fn all_projects_snapshot(s: Live) -> Vec<(str, botlib.client.Project)> {
+  let out: Vec<(str, botlib.client.Project)> = []
+  for h in s.registry.hosts {
+    for p in h.projects {
+      out.push((h.alias.clone(), p.clone()))
+    }
+  }
+  if out.is_empty() {
+    for p in s.workspace.shell.projects {
+      out.push((s.host_alias.clone(), p.clone()))
+    }
+  }
+  out
+}
+
+fn all_tasks_snapshot(s: Live) -> Vec<(str, botlib.client.Task)> {
+  let out = s.registry.all_tasks()
+  for t in s.client.tasks {
+    let seen = for pair in out {
+      if pair.1.id == t.id { break true }
+    } else { false }
+    if !seen { out.push((s.host_alias.clone(), t.clone())) }
+  }
+  out
+}
+
+fn inspectable_items(c: botlib.client.Client) -> Vec<botlib.client.Item> {
+  let out: Vec<botlib.client.Item> = []
+  let i = c.items.len()
+  while i > 0 {
+    i -= 1
+    let item = c.items[i]
+    if item.kind == "command" || item.kind == "tool" {
+      out.push(item.clone())
+    }
+  }
+  out
+}
+
+fn host_state_label(st: botlib.hosts.ConnectionState) -> str {
+  match st {
+    .Connected => "online",
+    .Connecting => "connecting",
+    .Disconnected => "offline",
+    .Error => "error",
+  }
+}
+
+fn format_output_lines(out: botlib.client.Output, inner: u64) -> Vec<str> {
+  if out.state.is_empty() { return ["Press Enter to load item output"] }
+  if out.state == "pending" { return ["Loading output for ${short_id(out.item)}..."] }
+  if out.state == "absent" { return ["No stored output for ${short_id(out.item)}"] }
+  if out.state == "error" { return ["Error: ${diagnostic(out.error)}"] }
+  let res = out.result
+  let kind = botlib.text(res, "kind")
+  let header = if kind == "command" {
+    let code_v = botlib.field(res, "exit_code")
+    if code_v.as_i64() is .Some(code) { "Command output (exit ${code})" } else { "Command output" }
+  } else if kind == "tool" {
+    let err = botlib.field(res, "is_error").as_bool() ?? false
+    if err { "Tool output (error)" } else { "Tool output" }
+  } else {
+    "Item output"
+  }
+  let body = botlib.field(res, "output")
+  let body_str = match body.as_str() {
+    .Some(text) => text,
+    .None => if body.is_null() { "" } else { body.encode() },
+  }
+  let lines: Vec<str> = [header]
+  for wl in wrap_lines(body_str, inner) {
+    lines.push(wl.clone())
+  }
+  lines
+}
+
+fn draw_overlay(mut s: Live, target: str, colors: Palette, mut v: tui.View<Intent>) {
+  let width = v.width()
+  let height = v.height()
+  let inner: u16 = if width > 2u16 { width - 2u16 } else { width }
+  let body_rows: u64 = if height > 6u16 { height.to_u64() - 6u64 } else { 2u64 }
+  let title = match s.overlay {
+    .Bots => "Hosts & Federated Bots",
+    .Sessions => "Sessions & Threads",
+    .Projects => "Projects",
+    .Tasks => "Tasks & Handoffs",
+    .Output => "Item Output Inspector",
+    .None => "",
+  }
+  let sub = match s.overlay {
+    .Bots => "${s.registry.connected_count()}/${s.registry.hosts.len()} hosts · ${s.registry.federated_bots().len()} bots",
+    .Sessions => "${all_threads_snapshot(s).len()} threads",
+    .Projects => "${all_projects_snapshot(s).len()} projects",
+    .Tasks => "${all_tasks_snapshot(s).len()} tasks",
+    .Output => "${inspectable_items(s.client).len()} items",
+    .None => "",
+  }
+  v.col(tui.Box { width: .Fill, height: .Fill, background: colors.paper, padding: .x(1) }) { mut v =>
+    masthead_badge(target, title, width, colors, mut v)
+    let banner_ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.PanelCover }
+    dither_banner(title, sub, 1u32, width, banner_ramp, colors, mut v)
+    if height >= 16u16 {
+      dither_divider(2u32, inner, colors, mut v)
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+      match s.overlay {
+        .Bots => draw_bots_body(mut s, body_rows, colors, mut v),
+        .Sessions => draw_sessions_body(mut s, body_rows, colors, mut v),
+        .Projects => draw_projects_body(mut s, body_rows, colors, mut v),
+        .Tasks => draw_tasks_body(mut s, body_rows, colors, mut v),
+        .Output => draw_output_body(mut s, inner.to_u64(), body_rows, colors, mut v),
+        .None => {},
+      }
+    }
+    if !s.notice.is_empty() {
+      v.text(clean(s.notice), .{ foreground: colors.ink, width: .Fill, cut: .Right })
+    }
+    let hint = match s.overlay {
+      .Bots => "Up/Dn select  Enter jump  /host add <name> <uri>  Esc close",
+      .Sessions => "Up/Dn select  Enter open  a archive  /new  Esc close",
+      .Projects => "Up/Dn select  Enter new session  Esc close",
+      .Tasks => "Up/Dn select  r review-peer  a approve  x reject  c cancel  Esc close",
+      .Output => "Up/Dn item  Enter load  PgUp/Dn scroll  Esc close",
+      .None => "Esc close",
+    }
+    v.text(hint, .{ foreground: colors.muted, width: .Fill, cut: .Right })
+  }
+}
+
+fn clamp_cursor_window(mut s: Live, total: u64, budget: u64) -> (u64, u64) {
+  if total == 0u64 {
+    s.overlay_cursor = 0
+    s.overlay_scroll = 0
+    return (0u64, 0u64)
+  }
+  if s.overlay_cursor >= total { s.overlay_cursor = total - 1 }
+  let cap = if budget == 0u64 { 1u64 } else { budget }
+  if s.overlay_cursor < s.overlay_scroll { s.overlay_scroll = s.overlay_cursor }
+  if s.overlay_cursor >= s.overlay_scroll + cap { s.overlay_scroll = s.overlay_cursor - cap + 1 }
+  let end = if s.overlay_scroll + cap < total { s.overlay_scroll + cap } else { total }
+  (s.overlay_scroll, end)
+}
+
+fn draw_bots_body(mut s: Live, body_rows: u64, colors: Palette, mut v: tui.View<Intent>) {
+  // Show registered hosts header summary.
+  let host_summary = ""
+  for h in s.registry.hosts {
+    if !host_summary.is_empty() { host_summary.push("  |  ") }
+    let st = host_state_label(h.state)
+    host_summary.push("${clean(h.alias)}[${clean(h.role)}:${st}]")
+  }
+  if !host_summary.is_empty() {
+    v.text("Hosts  ${host_summary}", .{ foreground: colors.muted, width: .Fill, cut: .Right })
+  }
+  let bots = s.registry.federated_bots()
+  if bots.is_empty() {
+    v.text("No bots loaded yet. Waiting for shell inventory or add a host with /host add.", .{ foreground: colors.muted, width: .Fill, cut: .Right })
+    return
+  }
+  let list_budget = if body_rows > 1u64 { body_rows - 1u64 } else { 1u64 }
+  let (start, end) = clamp_cursor_window(mut s, bots.len(), list_budget)
+  for i in start..end {
+    let fb = bots[i]
+    let selected = i == s.overlay_cursor
+    let state = if fb.bot.online { "online" } else { "offline" }
+    let role = if fb.bot.role.is_empty() { fb.host_role.clone() } else { fb.bot.role.clone() }
+    let host_label = if fb.bot.host.is_empty() { fb.host_alias.clone() } else { fb.bot.host.clone() }
+    let desc = if fb.bot.description.is_empty() { "" } else { " — ${clean(fb.bot.description)}" }
+    let marker = if selected { "> " } else { "  " }
+    let fg = if selected { colors.normal } else if fb.bot.online { colors.secondary } else { colors.muted }
+    v.text("${marker}${clean(fb.bot.name)}@${clean(host_label)}  [${clean(role)} · ${state}]${desc}", .{
+      foreground: fg,
+      background: if selected { colors.selected } else { colors.paper },
+      reverse: selected && colors.depth == terminal.ColorDepth.Mono,
+      bold: selected,
+      width: .Fill,
+      cut: .Right,
+    })
+  }
+}
+
+fn draw_sessions_body(mut s: Live, body_rows: u64, colors: Palette, mut v: tui.View<Intent>) {
+  let rows = all_threads_snapshot(s)
+  if rows.is_empty() {
+    v.text("No sessions or threads found. Use /new [project] [title] to start one.", .{ foreground: colors.muted, width: .Fill, cut: .Right })
+    return
+  }
+  let projects: Vec<botlib.client.Project> = []
+  for pair in all_projects_snapshot(s) { projects.push(pair.1.clone()) }
+  let (start, end) = clamp_cursor_window(mut s, rows.len(), body_rows)
+  for i in start..end {
+    let (alias, t) = rows[i]
+    let selected = i == s.overlay_cursor
+    let kind = if plain(t) { "session" } else if !t.task.is_empty() { "task" } else { "bot" }
+    let title = if t.title.is_empty() { short_id(t.id) } else { clean(t.title) }
+    let proj = project_title_for(projects, t.project)
+    let arch = if t.archived { " [archived]" } else { "" }
+    let dec = if t.open_decisions > 0 { " [${t.open_decisions} pending]" } else { "" }
+    let marker = if selected { "> " } else { "  " }
+    v.text("${marker}[${kind}] ${title}  (${clean(alias)}/${proj})  ${clean(t.status)}${dec}${arch}", .{
+      foreground: if selected { colors.normal } else { colors.secondary },
+      background: if selected { colors.selected } else { colors.paper },
+      reverse: selected && colors.depth == terminal.ColorDepth.Mono,
+      bold: selected,
+      width: .Fill,
+      cut: .Right,
+    })
+  }
+}
+
+fn draw_projects_body(mut s: Live, body_rows: u64, colors: Palette, mut v: tui.View<Intent>) {
+  let rows = all_projects_snapshot(s)
+  if rows.is_empty() {
+    v.text("No projects visible on connected hosts.", .{ foreground: colors.muted, width: .Fill, cut: .Right })
+    return
+  }
+  let threads = all_threads_snapshot(s)
+  let (start, end) = clamp_cursor_window(mut s, rows.len(), body_rows)
+  for i in start..end {
+    let (alias, p) = rows[i]
+    let selected = i == s.overlay_cursor
+    let count = 0u64
+    for pair in threads {
+      if pair.1.project == p.id { count += 1 }
+    }
+    let marker = if selected { "> " } else { "  " }
+    v.text("${marker}${clean(p.title)}  (${clean(alias)} · ${short_id(p.id)})  ${count} threads", .{
+      foreground: if selected { colors.normal } else { colors.secondary },
+      background: if selected { colors.selected } else { colors.paper },
+      reverse: selected && colors.depth == terminal.ColorDepth.Mono,
+      bold: selected,
+      width: .Fill,
+      cut: .Right,
+    })
+  }
+}
+
+fn draw_tasks_body(mut s: Live, body_rows: u64, colors: Palette, mut v: tui.View<Intent>) {
+  let rows = all_tasks_snapshot(s)
+  let extra = 0u64
+  if s.client.peer_task_review.state == "ready" {
+    let pr = s.client.peer_task_review
+    v.text("Peer Review  ${short_id(pr.task)} -> ${clean(pr.recipient)}: ${clean(pr.title)} (a approve / x reject)", .{
+      foreground: colors.warn, bold: true, width: .Fill, cut: .Right,
+    })
+    extra += 1
+  } else if s.client.handoff.state != "idle" && !s.client.handoff.state.is_empty() {
+    let hf = s.client.handoff
+    let dst = if hf.to_host.is_empty() { clean(hf.to_bot) } else { "${clean(hf.to_bot)}@${clean(hf.to_host)}" }
+    let detail = if hf.state == "error" { "error: ${diagnostic(hf.error)}" } else { clean(hf.state) }
+    v.text("Handoff  -> ${dst} (${clean(hf.direction)}) [${detail}]", .{
+      foreground: if hf.state == "error" { colors.err } else { colors.ok },
+      width: .Fill, cut: .Right,
+    })
+    extra += 1
+  }
+  if rows.is_empty() {
+    v.text("No tasks. Use /task <bot> <prompt> or /handoff <task_id> <bot[@host]> <reason>.", .{ foreground: colors.muted, width: .Fill, cut: .Right })
+    return
+  }
+  let budget = if body_rows > extra + 1u64 { body_rows - extra - 1u64 } else { 1u64 }
+  let (start, end) = clamp_cursor_window(mut s, rows.len(), budget)
+  for i in start..end {
+    let (alias, t) = rows[i]
+    let selected = i == s.overlay_cursor
+    let route = format_handoff_route(t)
+    let handoff_str = if route.is_empty() { "" } else { "  ${route} h=${t.hops}" }
+    let need = if t.needs_user { " [NEEDS USER]" } else { "" }
+    let marker = if selected { "> " } else { "  " }
+    v.text("${marker}[${clean(t.phase)}] ${short_id(t.id)} ${clean(t.title)} (${clean(alias)})${handoff_str}${need}", .{
+      foreground: if selected { colors.normal } else if t.needs_user { colors.warn } else { colors.secondary },
+      background: if selected { colors.selected } else { colors.paper },
+      reverse: selected && colors.depth == terminal.ColorDepth.Mono,
+      bold: selected,
+      width: .Fill,
+      cut: .Right,
+    })
+  }
+  if s.overlay_cursor < rows.len() {
+    let (_, sel) = rows[s.overlay_cursor]
+    let route = format_handoff_route(sel)
+    let detail = if !route.is_empty() {
+      "Lineage  ${route} · hops=${sel.hops}"
+    } else if !sel.doing.is_empty() {
+      "Doing  ${clean(sel.doing)}"
+    } else {
+      "Task  ${short_id(sel.id)} · ${clean(sel.phase)}"
+    }
+    v.text(detail, .{ foreground: colors.ok, width: .Fill, cut: .Right })
+  }
+}
+
+fn draw_output_body(mut s: Live, inner: u64, body_rows: u64, colors: Palette, mut v: tui.View<Intent>) {
+  let items = inspectable_items(s.client)
+  if items.is_empty() {
+    v.text("No command or tool items in this thread yet.", .{ foreground: colors.muted })
+    return
+  }
+  if s.overlay_cursor >= items.len() { s.overlay_cursor = items.len() - 1 }
+  let selected_item = items[s.overlay_cursor]
+  v.text("Item ${s.overlay_cursor + 1}/${items.len()}  [${clean(selected_item.kind)} · ${clean(selected_item.status)}]  ${clean(selected_item.text)}", .{
+    foreground: colors.normal, bold: true, width: .Fill, cut: .Right,
+  })
+  let out_lines = format_output_lines(s.client.output, inner)
+  let budget = if body_rows > 1u64 { body_rows - 1u64 } else { 1u64 }
+  let max_scroll = if out_lines.len() > budget { out_lines.len() - budget } else { 0u64 }
+  let scroll = if s.overlay_scroll > max_scroll { max_scroll } else { s.overlay_scroll }
+  s.overlay_scroll = scroll
+  let end = if scroll + budget < out_lines.len() { scroll + budget } else { out_lines.len() }
+  for i in scroll..end {
+    v.text(out_lines[i], .{ foreground: if i == 0 { colors.ok } else { colors.secondary }, width: .Fill, cut: .Right })
+  }
+}
+
+/// Handle keyboard input while an overlay is open. Returns wire bytes to send on the primary session.
+fn handle_overlay_key(mut s: Live, code: u32, mods: u8) -> std.bytes.Bytes needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+  let empty = std.bytes.Bytes.new()
+  if code == terminal.KEY_ESCAPE && mods == 0 {
+    close_overlay(mut s)
+    return empty
+  }
+  if mods == terminal.MOD_CTRL {
+    if code == 'b' { if s.overlay == .Bots { close_overlay(mut s) } else { open_overlay(mut s, .Bots) }; return empty }
+    if code == 's' { if s.overlay == .Sessions { close_overlay(mut s) } else { open_overlay(mut s, .Sessions) }; return empty }
+    if code == 'p' { if s.overlay == .Projects { close_overlay(mut s) } else { open_overlay(mut s, .Projects) }; return empty }
+    if code == 't' { if s.overlay == .Tasks { close_overlay(mut s) } else { open_overlay(mut s, .Tasks) }; return empty }
+    if code == 'o' { if s.overlay == .Output { close_overlay(mut s) } else { open_overlay(mut s, .Output) }; return empty }
+    return empty
+  }
+  if mods != 0 { return empty }
+  if code == terminal.KEY_UP || code == 'k' {
+    if s.overlay_cursor > 0 {
+      s.overlay_cursor -= 1
+      if s.overlay == .Output { s.overlay_scroll = 0 }
+    }
+    return empty
+  }
+  if code == terminal.KEY_DOWN || code == 'j' {
+    s.overlay_cursor += 1
+    if s.overlay == .Output { s.overlay_scroll = 0 }
+    return empty
+  }
+  if code == terminal.KEY_PAGE_UP {
+    s.overlay_scroll = if s.overlay_scroll >= 5 { s.overlay_scroll - 5 } else { 0u64 }
+    return empty
+  }
+  if code == terminal.KEY_PAGE_DOWN {
+    s.overlay_scroll += 5
+    return empty
+  }
+  match s.overlay {
+    .Bots => {
+      if code == terminal.KEY_ENTER {
+        let bots = s.registry.federated_bots()
+        if s.overlay_cursor < bots.len() {
+          let fb = bots[s.overlay_cursor]
+          let host_ep: Option<botlib.transport.Endpoint> = match s.registry.find(fb.host_alias) {
+            .Some(entry) => .Some(entry.endpoint.clone()),
+            .None => .None,
+          }
+          s.pending_switch = .Some(SwitchTarget {
+            host_alias: fb.host_alias.clone(),
+            endpoint: host_ep,
+            bot_name: fb.bot.name.clone(),
+            thread_id: fb.bot.standing_thread.clone(),
+          })
+          s.notice = "Switching to ${clean(fb.bot.name)}@${clean(fb.host_alias)}"
+          close_overlay(mut s)
+        }
+      }
+    },
+    .Sessions => {
+      let rows = all_threads_snapshot(s)
+      if s.overlay_cursor < rows.len() {
+        let (alias, t) = rows[s.overlay_cursor]
+        if code == terminal.KEY_ENTER {
+          let host_ep: Option<botlib.transport.Endpoint> = match s.registry.find(alias) {
+            .Some(entry) => .Some(entry.endpoint.clone()),
+            .None => .None,
+          }
+          s.pending_switch = .Some(SwitchTarget {
+            host_alias: alias.clone(),
+            endpoint: host_ep,
+            bot_name: "",
+            thread_id: t.id.clone(),
+          })
+          s.notice = "Opening thread ${short_id(t.id)}"
+          close_overlay(mut s)
+        } else if code == 'a' && t.id == s.client.thread {
+          s.receipt = if t.archived { "Thread unarchived" } else { "Thread archived" }
+          return s.client.set_archived(s.epoch, uuid()?, !t.archived)
+        }
+      }
+    },
+    .Projects => {
+      if code == terminal.KEY_ENTER {
+        let rows = all_projects_snapshot(s)
+        if s.overlay_cursor < rows.len() {
+          let (_, proj) = rows[s.overlay_cursor]
+          return start_new_session(mut s, proj.id, "Session")?
+        }
+      }
+    },
+    .Tasks => {
+      let rows = all_tasks_snapshot(s)
+      if code == 'a' && s.client.peer_task_review.state == "ready" {
+        let pr = s.client.peer_task_review
+        s.notice = "Approved peer task ${short_id(pr.task)}"
+        return s.client.decide_peer_task(s.epoch, botlib.PeerDecideSpec {
+          task: pr.task.clone(),
+          review: pr.review.clone(),
+          approve: true,
+        })
+      }
+      if code == 'x' && s.client.peer_task_review.state == "ready" {
+        let pr = s.client.peer_task_review
+        s.notice = "Rejected peer task ${short_id(pr.task)}"
+        return s.client.decide_peer_task(s.epoch, botlib.PeerDecideSpec {
+          task: pr.task.clone(),
+          review: pr.review.clone(),
+          approve: false,
+        })
+      }
+      if s.overlay_cursor < rows.len() {
+        let (_, task) = rows[s.overlay_cursor]
+        if code == 'r' {
+          s.notice = "Reviewing peer task ${short_id(task.id)}"
+          return s.client.review_peer_task(s.epoch, task.id)
+        }
+        if code == 'c' && !task.bot.is_empty() {
+          s.notice = "Cancelling task ${short_id(task.id)}"
+          return s.client.cancel_task(s.epoch, uuid()?, task.bot, task.id)
+        }
+      }
+    },
+    .Output => {
+      if code == terminal.KEY_ENTER {
+        let items = inspectable_items(s.client)
+        if s.overlay_cursor < items.len() {
+          let item = items[s.overlay_cursor]
+          s.overlay_scroll = 0
+          let bytes = s.client.item_output(s.epoch, item.id)
+          if bytes.is_empty() {
+            s.notice = "Item ID is not a UUID or output already pending"
+          }
+          return bytes
+        }
+      }
+    },
+    .None => {},
+  }
+  empty
+}
+
+fn start_new_session(mut s: Live, project_query: str, title: str) -> std.bytes.Bytes needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+  let projects: Vec<botlib.client.Project> = []
+  for pair in all_projects_snapshot(s) { projects.push(pair.1.clone()) }
+  let .Some(proj) = find_project(projects, project_query) else {
+    s.notice = "No matching project found (open ^P projects first)"
+    s.need_shell_sync = true
+    return std.bytes.Bytes.new()
+  }
+  let profile = if !s.client.server_desc.defaults.profile.is_empty() {
+    s.client.server_desc.defaults.profile.clone()
+  } else { "default" }
+  let model = if !s.client.server_desc.defaults.model.is_empty() {
+    s.client.server_desc.defaults.model.clone()
+  } else if !s.client.model.is_empty() {
+    s.client.model.clone()
+  } else { "default" }
+  let mode = if !s.client.server_desc.defaults.permission_mode.is_empty() {
+    s.client.server_desc.defaults.permission_mode.clone()
+  } else { "approval_required" }
+  let spec = botlib.client.Session {
+    project: proj.id.clone(),
+    profile: profile,
+    model: model,
+    title: if title.trim().is_empty() { "Session" } else { title.trim().clone() },
+    permission_mode: mode,
+  }
+  let cmd_id = uuid()?
+  let thread_id = uuid()?
+  if s.workspace.shell.live {
+    let wire = s.workspace.shell.create_session(s.workspace.shell.epoch, cmd_id, thread_id, spec)
+    if !wire.is_empty() {
+      s.shell_wire.push_bytes(wire.view_of())
+      s.notice = "Creating session in ${clean(proj.title)} (${short_id(thread_id)})"
+      close_overlay(mut s)
+      return std.bytes.Bytes.new()
+    }
+  }
+  // Fallback: encode directly on the primary operator link if shell client is syncing.
+  let direct = botlib.create_session(s.client.request_id() + 1, thread_id, cmd_id, spec)
+  s.notice = "Creating session in ${clean(proj.title)} (${short_id(thread_id)})"
+  close_overlay(mut s)
+  direct
+}
+
+fn split_first_word(text: str) -> (str, str) {
+  let trimmed = text.trim()
+  let sp: Option<u64> = for i in 0..trimmed.len() {
+    if trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t' { break .Some(i) }
+  } else { .None }
+  match sp {
+    .Some(idx) => {
+      let head = std.text.from_utf8_lossy(trimmed[0..idx])
+      let rest = std.text.from_utf8_lossy(trimmed[idx + 1..trimmed.len()]).trim()
+      (head, rest)
+    },
+    .None => (trimmed.clone(), ""),
+  }
+}
+
+/// Execute a slash command entered in the composer. Returns Wire v1 bytes for the primary session.
+fn run_slash_command(mut s: Live, raw: str) -> std.bytes.Bytes needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+  let empty = std.bytes.Bytes.new()
+  let (cmd, rest) = split_first_word(raw)
+  if cmd == "/help" {
+    s.notice = "/bots /hosts /bot <n> /sessions /projects /new /tasks /task <bot> <p> /handoff <id> <bot[@h]> <r> /output /rename /archive"
+    return empty
+  }
+  if cmd == "/bots" || cmd == "/hosts" {
+    open_overlay(mut s, .Bots)
+    return s.client.list_contacts(s.epoch)
+  }
+  if cmd == "/sessions" {
+    open_overlay(mut s, .Sessions)
+    return empty
+  }
+  if cmd == "/projects" {
+    open_overlay(mut s, .Projects)
+    return empty
+  }
+  if cmd == "/tasks" {
+    open_overlay(mut s, .Tasks)
+    return empty
+  }
+  if cmd == "/output" {
+    open_overlay(mut s, .Output)
+    if !rest.is_empty() {
+      return s.client.item_output(s.epoch, rest)
+    }
+    let items = inspectable_items(s.client)
+    if !items.is_empty() {
+      return s.client.item_output(s.epoch, items[0].id)
+    }
+    return empty
+  }
+  if cmd == "/bot" {
+    if rest.is_empty() {
+      open_overlay(mut s, .Bots)
+      return empty
+    }
+    let (bot_name, host_name) = split_bot_host(rest)
+    if s.registry.find_bot(bot_name, host_name) is .Some(fb) {
+      let ep: Option<botlib.transport.Endpoint> = match s.registry.find(fb.host_alias) {
+        .Some(entry) => .Some(entry.endpoint.clone()),
+        .None => .None,
+      }
+      s.pending_switch = .Some(SwitchTarget {
+        host_alias: fb.host_alias.clone(),
+        endpoint: ep,
+        bot_name: fb.bot.name.clone(),
+        thread_id: fb.bot.standing_thread.clone(),
+      })
+      s.notice = "Switching to ${clean(fb.bot.name)}@${clean(fb.host_alias)}"
+    } else {
+      let target_host = if host_name.is_empty() { s.host_alias.clone() } else { host_name }
+      s.pending_switch = .Some(SwitchTarget {
+        host_alias: target_host.clone(),
+        endpoint: .None,
+        bot_name: bot_name.clone(),
+        thread_id: "",
+      })
+      s.notice = "Resolving bot ${clean(bot_name)}@${clean(target_host)}"
+    }
+    return empty
+  }
+  if cmd == "/host" || cmd == "/connect" {
+    let args_str = if cmd == "/host" {
+      let (sub, after) = split_first_word(rest)
+      if sub != "add" {
+        s.notice = "Usage: /host add <alias> <tcp://host:port|unix:///path> [token]"
+        return empty
+      }
+      after
+    } else {
+      rest
+    }
+    let (alias, after_alias) = split_first_word(args_str)
+    let (uri, token) = split_first_word(after_alias)
+    if alias.is_empty() || uri.is_empty() {
+      s.notice = "Usage: /host add <alias> <tcp://host:port|unix:///path> [token]"
+      return empty
+    }
+    let .Some(parsed_ep) = botlib.transport.parse_endpoint(uri) else {
+      s.notice = "Invalid endpoint URI: ${clean(uri)}"
+      return empty
+    }
+    let ep = match parsed_ep {
+      .Tcp { target } => botlib.transport.Endpoint.Tcp {
+        target: botlib.transport.TcpEndpoint {
+          host: target.host,
+          port: target.port,
+          server_name: target.server_name,
+          pin_sha256: target.pin_sha256,
+          token: token.clone(),
+        },
+      },
+      other => other,
+    }
+    let added = s.registry.register(botlib.hosts.HostConfig {
+      alias: alias.clone(),
+      role: "remote",
+      endpoint: ep.clone(),
+    })
+    if !added {
+      s.notice = "Host ${clean(alias)} already registered"
+      return empty
+    }
+    s.pending_host_add = .Some(RemoteHostRequest { alias: alias.clone(), role: "remote", endpoint: ep })
+    s.notice = "Connecting host ${clean(alias)}"
+    return empty
+  }
+  if cmd == "/new" {
+    let (proj, title) = split_first_word(rest)
+    return start_new_session(mut s, proj, title)?
+  }
+  if cmd == "/rename" {
+    if rest.is_empty() { s.notice = "Usage: /rename <title>"; return empty }
+    s.receipt = "Thread renamed"
+    return s.client.rename_thread(s.epoch, uuid()?, rest)
+  }
+  if cmd == "/archive" {
+    s.receipt = "Thread archived"
+    return s.client.set_archived(s.epoch, uuid()?, true)
+  }
+  if cmd == "/unarchive" {
+    s.receipt = "Thread unarchived"
+    return s.client.set_archived(s.epoch, uuid()?, false)
+  }
+  if cmd == "/model" {
+    if rest.is_empty() { s.notice = "Usage: /model <model>"; return empty }
+    s.receipt = "Model updated"
+    return s.client.set_model(s.epoch, uuid()?, botlib.ModelSpec { model: rest })
+  }
+  if cmd == "/mode" {
+    if rest.is_empty() { s.notice = "Usage: /mode approval_required|auto_accept_edits|auto|full_access"; return empty }
+    s.receipt = "Permission mode updated"
+    return s.client.set_permission_mode(s.epoch, uuid()?, rest)
+  }
+  if cmd == "/task" {
+    let (bot, prompt) = split_first_word(rest)
+    if bot.is_empty() || prompt.is_empty() {
+      s.notice = "Usage: /task <bot> <prompt>"
+      return empty
+    }
+    s.receipt = "Task submitted to ${clean(bot)}"
+    return s.client.submit_task(s.epoch, uuid()?, botlib.TaskSpec { prompt: prompt, bot: bot })
+  }
+  if cmd == "/handoff" {
+    let (task_id, after_task) = split_first_word(rest)
+    let (target_bot, reason) = split_first_word(after_task)
+    if task_id.is_empty() || target_bot.is_empty() || reason.is_empty() {
+      s.notice = "Usage: /handoff <task_id> <bot[@host]> <reason>"
+      return empty
+    }
+    let (to_bot, to_host) = split_bot_host(target_bot)
+    let dir = if !to_host.is_empty() { "cross_server" } else { "lateral" }
+    let from_bot = match s.client.target {
+      .Some(t) => t.name.clone(),
+      .None => s.client.contact.bot.clone(),
+    }
+    s.receipt = "Handoff requested -> ${clean(target_bot)}"
+    return s.client.handoff_task(s.epoch, uuid()?, botlib.HandoffSpec {
+      from_bot: from_bot,
+      to_bot: to_bot,
+      to_host: to_host,
+      direction: dir,
+      prompt: reason,
+      parent_task: task_id,
+    })
+  }
+  if cmd == "/peer" {
+    let (action, after_act) = split_first_word(rest)
+    let (task_id, review_id) = split_first_word(after_act)
+    if action == "review" && !task_id.is_empty() {
+      s.notice = "Inspecting peer task ${short_id(task_id)}"
+      return s.client.review_peer_task(s.epoch, task_id)
+    }
+    if (action == "approve" || action == "reject") && !task_id.is_empty() {
+      let rev = if !review_id.is_empty() { review_id } else { s.client.peer_task_review.review.clone() }
+      if rev.is_empty() {
+        s.notice = "Run /peer review <task_id> first or pass review token"
+        return empty
+      }
+      let ok = action == "approve"
+      s.notice = if ok { "Approving peer task ${short_id(task_id)}" } else { "Rejecting peer task ${short_id(task_id)}" }
+      return s.client.decide_peer_task(s.epoch, botlib.PeerDecideSpec {
+        task: task_id,
+        review: rev,
+        approve: ok,
+      })
+    }
+    s.notice = "Usage: /peer review|approve|reject <task_id> [review]"
+    return empty
+  }
+  s.notice = "Unknown command ${clean(cmd)} (try /help)"
+  empty
+}

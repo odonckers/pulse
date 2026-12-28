@@ -4,7 +4,7 @@ Package {
   toolchain: "0.0.22"
   ffi: Ffi {}
   deps: [
-    Dep { name: "botlib", allow_ffi: true, source: .Git { url: "https://github.com/odonckers/botlib.git", rev: "5b728f38171bedb7a7a38d5408e177248924e066", path: "blood" } }
+    Dep { name: "botlib", allow_ffi: true, caps: [.Process], source: .Git { url: "https://github.com/odonckers/botlib.git", rev: "f136c36c01f6e1ed446bbad90d22cce37140b170" } }
     Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
     Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
   ]

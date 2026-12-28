@@ -43,3 +43,27 @@ test "session lookup is explicit, scoped and separate from exact threads" {
   assert parse(["attach", "--session", "01941234", "chief"]).mode == Mode.Invalid
   assert parse(["sessions", "--fixture"]).mode == Mode.Invalid
 }
+
+test "remote TCP endpoint, token, pairing proof, and unix endpoint parse cleanly" {
+  let tcp = parse(["--host", "nas", "--endpoint", "tcp://10.0.0.5:4141", "--token", "tok123", "attach", "builder"])
+  assert tcp.mode == Mode.Live && tcp.host == "nas" && tcp.endpoint == "tcp://10.0.0.5:4141"
+  assert tcp.token == "tok123" && tcp.bot == "builder"
+  let ep = resolve_endpoint(tcp, EndpointEnv {})
+  assert ep is .Some(.Tcp { target }) && target.host == "10.0.0.5" && target.port == 4141u16 && target.token == "tok123"
+
+  let pair = parse(["--endpoint", "tcp://127.0.0.1:4141", "--pair", "proofhex", "--device", "laptop"])
+  assert pair.mode == Mode.Live && pair.pair == "proofhex" && pair.device == "laptop"
+  let ep_pair = resolve_endpoint(pair, EndpointEnv {})
+  assert ep_pair is .Some(.Tcp { target }) && target.pair_proof == "proofhex" && target.pair_device_name == "laptop"
+
+  let ux = parse(["--endpoint", "unix:///tmp/custom.sock", "sessions"])
+  assert ux.mode == Mode.Sessions
+  let ep_ux = resolve_endpoint(ux, EndpointEnv {})
+  assert ep_ux is .Some(.Unix { path }) && path == "/tmp/custom.sock"
+
+  // Reject invalid endpoint/token/pair combinations.
+  assert parse(["--endpoint", "http://bad:80"]).mode == Mode.Invalid
+  assert parse(["--token", "tok123"]).mode == Mode.Invalid
+  assert parse(["--endpoint", "unix:///tmp/a.sock", "--token", "tok123"]).mode == Mode.Invalid
+  assert parse(["--endpoint", "tcp://127.0.0.1:4141", "--token", "a", "--pair", "b"]).mode == Mode.Invalid
+}

@@ -1,34 +1,111 @@
 namespace pulse
 
+/// Hudson Highlands terminal palette aligned with `botlib.highlands.HighlandsTheme`.
 @derive(Copy)
 struct Palette {
   paper: tui.Color = tui.Color.default(),
+  surface: tui.Color = tui.Color.default(),
+  elevated: tui.Color = tui.Color.default(),
+  selected: tui.Color = tui.Color.default(),
+  border: tui.Color = tui.Color.default(),
+  border_active: tui.Color = tui.Color.default(),
   normal: tui.Color = tui.Color.default(),
+  secondary: tui.Color = tui.Color.default(),
+  muted: tui.Color = tui.Color.default(),
   accent: tui.Color = tui.Color.default(),
+  accent_bright: tui.Color = tui.Color.default(),
   ink: tui.Color = tui.Color.default(),
+  ok: tui.Color = tui.Color.default(),
+  warn: tui.Color = tui.Color.default(),
+  err: tui.Color = tui.Color.default(),
+  depth: terminal.ColorDepth = terminal.ColorDepth.Mono,
+  light: bool = false,
 }
 
 fn palette(theme: tui.Theme) -> Palette {
-  if theme.depth == terminal.ColorDepth.Mono || theme.depth == terminal.ColorDepth.C16 {
-    return Palette {}
+  if theme.depth == terminal.ColorDepth.Mono {
+    return Palette { depth: terminal.ColorDepth.Mono, light: theme.mode is .Light }
   }
-  let accent = tui.Color.hex(0xDC1F3A)
+  if theme.depth == terminal.ColorDepth.C16 {
+    return Palette {
+      border: tui.Color.ansi(8u8),
+      border_active: tui.Color.ansi(1u8),
+      muted: tui.Color.ansi(8u8),
+      accent: tui.Color.ansi(1u8),
+      accent_bright: tui.Color.ansi(9u8),
+      ink: tui.Color.ansi(9u8),
+      ok: tui.Color.ansi(3u8),
+      warn: tui.Color.ansi(9u8),
+      err: tui.Color.ansi(9u8),
+      depth: terminal.ColorDepth.C16,
+      light: theme.mode is .Light,
+    }
+  }
+  let h = botlib.highlands.theme()
   if theme.mode is .Light {
     return Palette {
-      paper: tui.Color.hex(0xFFFFFF), normal: tui.Color.hex(0x101316),
-      accent, ink: accent,
+      paper: tui.Color.hex(0xf7f7f7u32),
+      surface: tui.Color.hex(0xffffffu32),
+      elevated: tui.Color.hex(0xf2f2f2u32),
+      selected: tui.Color.hex(0xe8e8e8u32),
+      border: tui.Color.hex(0xdbdbdbu32),
+      border_active: tui.Color.hex(0xaeaeaeu32),
+      normal: tui.Color.hex(0x171717u32),
+      secondary: tui.Color.hex(0x5c5c5cu32),
+      muted: tui.Color.hex(0x808080u32),
+      accent: tui.Color.hex(0x171717u32),
+      accent_bright: tui.Color.hex(0x080808u32),
+      ink: tui.Color.hex(0x171717u32),
+      ok: tui.Color.hex(0x198b43u32),
+      warn: tui.Color.hex(0xac8833u32),
+      err: tui.Color.hex(0xd92e3cu32),
+      depth: theme.depth,
+      light: true,
     }
   }
   Palette {
-    paper: tui.Color.hex(0x101316), normal: tui.Color.hex(0xF2F1EB),
-    accent, ink: tui.Color.hex(0xFF6577),
+    paper: tui.Color.hex(h.bg_canvas),
+    surface: tui.Color.hex(h.bg_surface),
+    elevated: tui.Color.hex(h.bg_elevated),
+    selected: tui.Color.hex(h.bg_selected),
+    border: tui.Color.hex(h.border_subtle),
+    border_active: tui.Color.hex(h.border_active),
+    normal: tui.Color.hex(h.text_primary),
+    secondary: tui.Color.hex(h.text_secondary),
+    muted: tui.Color.hex(h.text_muted),
+    accent: tui.Color.hex(h.accent_primary),
+    accent_bright: tui.Color.hex(h.accent_bright),
+    ink: tui.Color.hex(h.text_primary),
+    ok: tui.Color.hex(h.status_ok),
+    warn: tui.Color.hex(h.status_warn),
+    err: tui.Color.hex(h.status_err),
+    depth: theme.depth,
+    light: false,
+  }
+}
+
+fn masthead_badge(target: str, badge: str, width: u16, colors: Palette, mut v: tui.View<Intent>) {
+  let clean_target = clean(target)
+  let clean_badge = clean(badge)
+  let prefix_len = 12u64 + clean_target.len() + (if clean_badge.is_empty() { 0u64 } else { clean_badge.len() + 3u64 })
+  let inner = if width > 2u16 { width.to_u64() - 2u64 } else { 0u64 }
+  let tail: u16 = if inner >= prefix_len + 6u64 { (inner - prefix_len - 2u64).to_u16() } else { 0u16 }
+  v.rich(.{ width: .Fill }) { mut v =>
+    v.span("[|", .{ foreground: colors.normal, background: colors.paper, bold: true })
+    v.span("_", .{ foreground: colors.accent, background: colors.paper, bold: true })
+    v.span(" Pulse / ${clean_target}", .{ foreground: colors.ink, background: colors.paper, bold: true })
+    if !clean_badge.is_empty() {
+      v.span("  ${clean_badge}", .{ foreground: colors.ok, background: colors.paper })
+    }
+    if tail >= 4u16 {
+      let accent_w: u16 = if tail > 18u16 { 18u16 } else { tail }
+      let ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.NativeAccent }
+      v.span("  ", .{ foreground: colors.normal, background: colors.paper })
+      emit_dither_spans(0u32, accent_w, ramp, colors, false, mut v)
+    }
   }
 }
 
 fn masthead(target: str, colors: Palette, mut v: tui.View<Intent>) {
-  v.rich(.{ width: .Fill }) { mut v =>
-    v.span("[|", .{ foreground: colors.normal, bold: true })
-    v.span("_", .{ foreground: colors.accent, bold: true })
-    v.span(" Pulse / ${target}", .{ foreground: colors.ink, bold: true })
-  }
+  masthead_badge(target, "", v.width(), colors, mut v)
 }

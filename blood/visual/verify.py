@@ -61,17 +61,30 @@ def update(screen, fd, keys, needle):
 def palette(screen, mode):
     mark = screen.find("[|_ Pulse")
     request = screen.find("Request  Allow file access?")
-    if mode in ("mono", "limited"):
+    if mode == "mono":
         assert all(c.fg is None and c.bg is None for row in screen.rows for c in row)
         return
+    if mode == "limited":
+        # C16 uses only ANSI 16 accents (never 24-bit RGB hex or 256-color codes).
+        for row in screen.rows:
+            for c in row:
+                assert c.fg is None or c.fg.startswith("ansi:"), c
+                assert c.bg is None or c.bg.startswith("ansi:"), c
+        return
     light = mode == "light"
-    paper = "ffffff" if light else "101316"
-    ink = "dc1f3a" if light else "ff6577"
-    normal = "101316" if light else "f2f1eb"
-    for cells, color, minimum in [(mark[:2], normal, 4.5), (mark[2:3], "dc1f3a", 3),
+    # OpenCode monochrome theme:
+    # Dark: COL_NATIVE_BG=161616, COL_NATIVE_TEXT=ededed
+    # Light: paper=f7f7f7, text=171717
+    paper = "f7f7f7" if light else "161616"
+    ink = "171717" if light else "ededed"
+    normal = "171717" if light else "ededed"
+    accent = "171717" if light else "ededed"
+    for cells, color, minimum in [(mark[:2], normal, 4.5), (mark[2:3], accent, 3),
                                   (mark[4:] + request, ink, 4.5)]:
-        assert all((c.fg, c.bg) == (color, paper) and not c.reverse for c in cells)
+        assert all((c.fg, c.bg) == (color, paper) and not c.reverse for c in cells), (cells, color, paper)
         assert contrast(color, paper) >= minimum
+    if len(screen.rows) >= 16:
+        assert "▀" in screen.text(), "Expected deterministic half-block Highlands dither"
 
 
 def panel(name, screen):
@@ -137,7 +150,7 @@ def main():
     parser.add_argument("--html", type=Path, help="write a local review gallery")
     args = parser.parse_args()
     panels = []
-    for size in [(34, 10), (96, 24)]:
+    for size in [(34, 10), (80, 24), (96, 24), (120, 36)]:
         for mode in ("dark", "light", "mono", "limited"):
             exercise(size, mode, panels)
     with terminal((33, 9), "mono", "--fixture") as fd:

@@ -5,19 +5,37 @@ fn uuid() -> str needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } 
   id.text()
 }
 
+fn close_opt_session(move opt: Option<botlib.transport.HostSession>) needs { std.os.Libc, std.sys.Process } {
+  if move opt is .Some(sess) {
+    botlib.transport.HostSession.close(move sess)
+  }
+}
+
 fn handle(mut s: Live, ev: terminal.Event, rx: [u8]) -> std.bytes.Bytes needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
   let empty = std.bytes.Bytes.new()
   match ev {
     .Focus { gained } => { s.active = gained; s.choice = 0 },
     .Resize { .. } => invalidate_review(mut s),
     .Paste { span } => {
-      if writable(s) && !s.review && s.composer == .Editing {
-        let off = span.off.to_u64()
-        s.editor.paste(std.text.from_utf8_lossy(rx[off..off + span.len.to_u64()]))
+      let off = span.off.to_u64()
+      let pasted = std.text.from_utf8_lossy(rx[off..off + span.len.to_u64()])
+      if s.review && !s.client.pending.is_empty() && interactive(s) && s.client.host.role == "operator" {
+        let p = s.client.pending[active_pending_index(s)]
+        if s.review_text_mode || (p.agent && p.options.is_empty()) {
+          s.decision_editor.paste(pasted)
+        }
+      } else if writable(s) && !s.review && s.composer == .Editing {
+        s.editor.paste(pasted)
       }
     },
     .Key { code, mods, kind, .. } => {
       if kind == terminal.KEY_RELEASE || !interactive(s) { return empty }
+      if s.overlay != .None {
+        if kind == terminal.KEY_REPEAT && (code == terminal.KEY_ENTER || code == terminal.KEY_ESCAPE) {
+          return empty
+        }
+        return handle_overlay_key(mut s, code, mods)?
+      }
       if browse(mut s, code, mods) || !writable(s) { return empty }
       if kind == terminal.KEY_REPEAT && (s.review || code == terminal.KEY_ENTER || code == terminal.KEY_TAB || mods != 0) {
         return empty
@@ -27,47 +45,159 @@ fn handle(mut s: Live, ev: terminal.Event, rx: [u8]) -> std.bytes.Bytes needs { 
         return empty
       }
       s.notice = ""
-      if mods == terminal.MOD_CTRL && code == 'k' {
-        let turn = turn_id(s.client)
-        if turn.is_empty() { s.notice = "No active turn"; return empty }
-        pause_draft(mut s)
-        s.receipt = "Cancellation requested"
-        return s.client.cancel(s.epoch, uuid()?, turn)
+      if mods == terminal.MOD_CTRL && !s.review {
+        if code == 'b' {
+          open_overlay(mut s, .Bots)
+          return s.client.list_contacts(s.epoch)
+        }
+        if code == 's' { open_overlay(mut s, .Sessions); return empty }
+        if code == 'p' { open_overlay(mut s, .Projects); return empty }
+        if code == 't' { open_overlay(mut s, .Tasks); return empty }
+        if code == 'o' {
+          open_overlay(mut s, .Output)
+          let items = inspectable_items(s.client)
+          if !items.is_empty() {
+            return s.client.item_output(s.epoch, items[0].id)
+          }
+          return empty
+        }
+        if code == 'k' {
+          let turn = turn_id(s.client)
+          if turn.is_empty() { s.notice = "No active turn"; return empty }
+          pause_draft(mut s)
+          s.receipt = "Cancellation requested"
+          return s.client.cancel(s.epoch, uuid()?, turn)
+        }
       }
       if code == terminal.KEY_TAB && !s.client.pending.is_empty() {
-        if s.review { s.composer = .Resuming }
-        s.review = !s.review
-        s.choice = 0
-        s.displayed_id = ""
+        if s.review {
+          s.composer = .Resuming
+          s.review = false
+          s.review_text_mode = false
+          s.review_scroll = 0
+          s.choice = 0
+          s.displayed_id = ""
+        } else {
+          s.review = true
+          s.review_scroll = 0
+          s.choice = 0
+          s.displayed_id = ""
+          let p = s.client.pending[active_pending_index(s)]
+          s.review_text_mode = p.agent && p.options.is_empty()
+          if s.review_text_mode { s.decision_editor.clear() }
+        }
         return empty
       }
       if s.review {
+        let idx = active_pending_index(s)
+        let p = s.client.pending[idx]
+        let is_free_text = s.review_text_mode || (p.agent && p.options.is_empty())
+        if is_free_text {
+          if code == terminal.KEY_ESCAPE && mods == 0 {
+            if !p.options.is_empty() {
+              s.review_text_mode = false
+              s.decision_editor.clear()
+            } else {
+              s.review = false
+              s.review_text_mode = false
+              s.choice = 0
+              s.composer = .Resuming
+            }
+            return empty
+          }
+          if s.decision_editor.handle_key(tui.KeyEvent { code, mods, kind }) == tui.InputAction.Submit {
+            let reply = s.decision_editor.text()
+            if !reply.trim().is_empty() {
+              s.review = false
+              s.review_text_mode = false
+              s.choice = 0
+              s.decision_editor.clear()
+              pause_draft(mut s)
+              s.receipt = "Decision recorded"
+              return s.client.answer_text(s.epoch, uuid()?, p.id, reply)
+            }
+          }
+          return empty
+        }
         if code == terminal.KEY_ESCAPE && mods == 0 {
+          if s.choice > 0 {
+            s.choice = 0
+            s.displayed_id = ""
+            return empty
+          }
           s.review = false
+          s.review_scroll = 0
           s.choice = 0
           s.composer = .Resuming
           return empty
         }
-        if mods != 0 || !reviewable(s.client.pending[0], s.width) { return empty }
-        if code == terminal.KEY_ENTER && s.choice > 0 && s.choice <= s.client.pending[0].options.len() {
-          let p = s.client.pending[0]
+        if mods != 0 { return empty }
+        if code == terminal.KEY_PAGE_UP {
+          s.review_scroll = if s.review_scroll >= 3 { s.review_scroll - 3 } else { 0u64 }
+          return empty
+        }
+        if code == terminal.KEY_PAGE_DOWN {
+          s.review_scroll += 3
+          return empty
+        }
+        if !reviewable(p, s.width) { return empty }
+        if code == 't' && p.agent && s.choice == 0 {
+          s.review_text_mode = true
+          s.decision_editor.clear()
+          return empty
+        }
+        if s.choice == 0 && s.client.pending.len() > 1 {
+          if code == '[' || code == terminal.KEY_LEFT {
+            s.review_index = if idx == 0 { s.client.pending.len() - 1 } else { idx - 1 }
+            s.review_scroll = 0
+            return empty
+          }
+          if code == ']' || code == terminal.KEY_RIGHT {
+            s.review_index = (idx + 1) % s.client.pending.len()
+            s.review_scroll = 0
+            return empty
+          }
+        }
+        if code == terminal.KEY_ENTER && s.choice > 0 && s.choice <= p.options.len() {
           let option = p.options[s.choice - 1]
           s.choice = 0
           if s.displayed_request != p.id || s.displayed_id != option.id || s.displayed_label != option.label {
             return empty
           }
           s.review = false
+          s.review_scroll = 0
           pause_draft(mut s)
           s.receipt = "Decision recorded"
           return s.client.answer(s.epoch, uuid()?, s.displayed_request, s.displayed_id)
         }
+        if code == terminal.KEY_DOWN {
+          s.displayed_id = ""
+          if !p.options.is_empty() {
+            s.choice = if s.choice >= p.options.len() { 1u64 } else { s.choice + 1 }
+          }
+          return empty
+        }
+        if code == terminal.KEY_UP {
+          s.displayed_id = ""
+          if !p.options.is_empty() {
+            s.choice = if s.choice <= 1 { p.options.len() } else { s.choice - 1 }
+          }
+          return empty
+        }
         s.displayed_id = ""
         s.choice = 0
-        if code == '1' { s.choice = 1 }
-        if code == '2' && s.client.pending[0].options.len() >= 2 { s.choice = 2 }
+        if code >= '1' && code <= '9' {
+          let n = (code - '0').to_u64()
+          if n <= p.options.len() { s.choice = n }
+        }
       } else if s.editor.handle_key(tui.KeyEvent { code, mods, kind }) == tui.InputAction.Submit {
         let message = s.editor.text()
-        if !message.trim().is_empty() {
+        let trimmed = message.trim()
+        if !trimmed.is_empty() {
+          if trimmed.starts_with("/") {
+            s.editor.clear()
+            return run_slash_command(mut s, trimmed)?
+          }
           s.receipt = "Message sent"
           let data = s.client.send(s.epoch, uuid()?, uuid()?, uuid()?, message)
           if !data.is_empty() { s.editor.clear() }
@@ -80,72 +210,57 @@ fn handle(mut s: Live, ev: terminal.Event, rx: [u8]) -> std.bytes.Bytes needs { 
   empty
 }
 
-fn abort_bridge(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
-  if move child is .Some(proc) { std.sys.IoChild.abort(move proc) }
-}
-
-fn bridge_write(mut child: std.sys.IoChild, data: std.bytes.Bytes) -> bool {
-  if data.is_empty() { return true }
-  try { child.write_all(data.view_of())?; true } catch { std.sys.IoError { .. } => false }
-}
-
-struct BridgeClock {
-  received: u64,
-  beat: u64,
-}
-
-fn bridge_poll(mut child: std.sys.IoChild, mut c: botlib.client.Client, mut clock: BridgeClock, now: u64, wait_ms: u64, mut buf: std.bytes.Bytes) -> botlib.local.Poll {
-  buf.clear()
-  let n = try { child.read_stdout_within(mut buf, wait_ms)? } catch {
-    std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.TimedOut { 1u64 } else { 0u64 },
-  }
-  if n == 0 { return .Closed }
-  if !buf.is_empty() {
-    let before = c.received
-    let reply = c.feed(buf.view_of())
-    if c.received != before { clock.received = now }
-    if c.closed || !bridge_write(mut child, reply) { return .Closed }
-  }
-  let ms = c.host.heartbeat_ms
-  if ms > 0 && ms <= 600000 {
-    if (now - clock.received) / 1000000 >= 3 * ms { return .Closed }
-    if (now - clock.beat) / 1000000 >= ms {
-      if !bridge_write(mut child, botlib.heartbeat()) { return .Closed }
-      clock.beat = now
-    }
-  } else if now - clock.received > 10000000000 { return .Closed }
-  if buf.is_empty() { .Idle } else { .Progress }
-}
-
-fn poll_link(mut s: Live, mut local: botlib.local.Session, mut bridge: Option<std.sys.IoChild>,
-             mut clock: BridgeClock, now: u64, wait_ms: u64, mut buf: std.bytes.Bytes) -> botlib.local.Poll needs { std.os.Libc, std.sys.Process } {
-  if std.mem.replace(mut bridge, .None) is .Some(child) {
-    let step = bridge_poll(mut child, mut s.client, mut clock, now, wait_ms, mut buf)
-    abort_bridge(std.mem.replace(mut bridge, .Some(move child)))
-    step
-  } else {
-    std.mem.swap(mut s.client, mut local.client)
-    let step = local.poll(wait_ms)
-    std.mem.swap(mut s.client, mut local.client)
-    step
-  }
-}
-
-// Bound the entire lookup, even if the peer sends heartbeats without a catalog.
-fn load_sessions(mut s: Live, mut local: botlib.local.Session, mut bridge: Option<std.sys.IoChild>) -> bool needs { std.os.Libc, std.sys.Clock, std.sys.Process } {
+/// Bound the initial catalog lookup using `botlib.transport.HostSession`.
+fn load_sessions(mut s: Live, mut wire: botlib.transport.HostSession) -> bool needs { std.os.Libc, std.sys.Process } {
   let start = std.perf.now_ns()
-  let clock = BridgeClock { received: start, beat: start }
-  let buf = std.bytes.Bytes.new()
   while !s.client.live {
     let now = std.perf.now_ns()
     if now - start >= 10000000000 { s.client.error = "timeout"; return false }
-    if poll_link(mut s, mut local, mut bridge, mut clock, now, 50, mut buf) is .Closed { return false }
+    std.mem.swap(mut s.client, mut wire.client)
+    let step = wire.poll(50)
+    std.mem.swap(mut s.client, mut wire.client)
+    if step is .Closed { return false }
   }
+  let alias = s.host_alias.clone()
+  let snap = s.client.clone()
+  sync_shell_client(mut s, alias, snap)
   true
 }
 
-// The view and the local session take turns owning one client. No transcript copy.
-fn session(mut s: Live, mut local: botlib.local.Session, mut bridge: Option<std.sys.IoChild>) -> bool needs {
+fn poll_aux_shell(mut s: Live, alias: str, mut slot: Option<botlib.transport.HostSession>, flush_wire: bool) -> bool needs { std.os.Libc, std.sys.Process } {
+  let dirty = false
+  if std.mem.replace(mut slot, .None) is .Some(sess) {
+    let alive = true
+    if flush_wire && !s.shell_wire.is_empty() && sess.client.live {
+      let bytes = std.mem.replace(mut s.shell_wire, std.bytes.Bytes.new())
+      if !sess.write(bytes.view_of(), 1000) { alive = false }
+    }
+    if alive {
+      match sess.poll(0) {
+        .Progress => {
+          sync_shell_client(mut s, alias, sess.client)
+          dirty = true
+        },
+        .Closed => {
+          s.registry.set_state(alias, botlib.hosts.ConnectionState.Disconnected, sess.client.error)
+          alive = false
+          dirty = true
+        },
+        .Idle => {},
+      }
+    }
+    if alive {
+      close_opt_session(std.mem.replace(mut slot, .Some(move sess)))
+    } else {
+      botlib.transport.HostSession.close(move sess)
+    }
+  }
+  dirty
+}
+
+/// Interactive TUI session loop driven exclusively by `botlib.transport.HostSession`.
+/// Returns `true` when the user quit (or requested a clean thread/host switch via `s.pending_switch`).
+fn session(mut s: Live, mut wire: botlib.transport.HostSession, primary_endpoint: botlib.transport.Endpoint) -> bool needs {
   std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
   let cfg = tui.RunConfig { title: "Pulse", mouse: false, kitty: false }
@@ -159,12 +274,17 @@ fn session(mut s: Live, mut local: botlib.local.Session, mut bridge: Option<std.
   defer terminal.WakeChannel.close(move wake)
   let scratch: [u8; 4096] = [0; 4096]
   let events = Vec.with_capacity<terminal.Event>(64)
-  let buf = std.bytes.Bytes.new()
-  let clock = BridgeClock { received: h.now(), beat: h.now() }
+  let shell_slot: Option<botlib.transport.HostSession> = .None
+  defer close_opt_session(move shell_slot)
+  let remote_slot: Option<botlib.transport.HostSession> = .None
+  defer close_opt_session(move remote_slot)
+  let remote_alias = ""
   while h.is_tty() {
     let now = h.now()
     let waiting = !s.client.inflight.is_empty()
-    let result = poll_link(mut s, mut local, mut bridge, mut clock, now, 0, mut buf)
+    std.mem.swap(mut s.client, mut wire.client)
+    let result = wire.poll(0)
+    std.mem.swap(mut s.client, mut wire.client)
     match result {
       .Closed => { s.disconnected = true; return false },
       .Progress => {
@@ -173,6 +293,36 @@ fn session(mut s: Live, mut local: botlib.local.Session, mut bridge: Option<std.
         rt.mark_dirty()
       },
       .Idle => {},
+    }
+    // Lazily open a concurrent shell HostSession when user opens overlays or requests shell sync.
+    if s.need_shell_sync && shell_slot is .None {
+      s.need_shell_sync = false
+      let sh = botlib.transport.host_session(primary_endpoint.clone(), botlib.client.shell(s.host_alias))
+      if sh.connect() {
+        close_opt_session(std.mem.replace(mut shell_slot, .Some(move sh)))
+        s.registry.set_state(s.host_alias, botlib.hosts.ConnectionState.Connecting, "")
+      } else {
+        botlib.transport.HostSession.close(move sh)
+      }
+      rt.mark_dirty()
+    }
+    // Open a remote host shell HostSession when requested via `/host add` or `/connect`.
+    if std.mem.replace(mut s.pending_host_add, .None) is .Some(req) {
+      let rm = botlib.transport.host_session(req.endpoint.clone(), botlib.client.shell(req.alias))
+      if rm.connect() {
+        remote_alias = req.alias.clone()
+        close_opt_session(std.mem.replace(mut remote_slot, .Some(move rm)))
+        s.registry.set_state(req.alias, botlib.hosts.ConnectionState.Connecting, "")
+      } else {
+        botlib.transport.HostSession.close(move rm)
+        s.registry.set_state(req.alias, botlib.hosts.ConnectionState.Error, "connect_failed")
+        s.notice = "Cannot connect host ${clean(req.alias)}"
+      }
+      rt.mark_dirty()
+    }
+    if poll_aux_shell(mut s, s.host_alias, mut shell_slot, true) { rt.mark_dirty() }
+    if !remote_alias.is_empty() && poll_aux_shell(mut s, remote_alias, mut remote_slot, false) {
+      rt.mark_dirty()
     }
     if rt.is_dirty() {
       rt.render(now) { mut v => thread(mut s, mut v) }
@@ -190,98 +340,90 @@ fn session(mut s: Live, mut local: botlib.local.Session, mut bridge: Option<std.
       }
       let data = try { handle(mut s, ev, rt.rx.view_of())? } catch { std.os.Errno { .. } => return false }
       if !data.is_empty() {
-        let sent = if std.mem.replace(mut bridge, .None) is .Some(child) {
-          let ok = bridge_write(mut child, data)
-          abort_bridge(std.mem.replace(mut bridge, .Some(move child)))
-          ok
-        } else {
-          std.mem.swap(mut s.client, mut local.client)
-          let ok = local.write(data.view_of(), 1000)
-          std.mem.swap(mut s.client, mut local.client)
-          ok
-        }
+        std.mem.swap(mut s.client, mut wire.client)
+        let sent = wire.write(data.view_of(), 1000)
+        std.mem.swap(mut s.client, mut wire.client)
         if !sent { return false }
       }
+      if s.pending_switch is .Some(_) { return true }
       rt.mark_dirty()
     }
   }
   false
 }
 
-fn socket_path(runtime: str, state: str, home: str) -> str {
-  if runtime.starts_with("/") { return "${runtime}/botd/server.sock" }
-  if state.starts_with("/") { return "${state}/botd/run/server.sock" }
-  if home.starts_with("/") { return "${home}/.local/state/botd/run/server.sock" }
-  ""
-}
-
 fn attach(cmd: Command) -> u8 needs {
   std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Clock,
   terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup
 } {
-  let bridge = std.sys.command("botd")
-  let local = cmd.host.is_empty() || cmd.host == "local"
-  let direct = local && (std.os.env("PULSE_LOCAL") ?? "") != "bridge"
-  let path = socket_path(std.os.env("XDG_RUNTIME_DIR") ?? "", std.os.env("XDG_STATE_HOME") ?? "", std.os.env("HOME") ?? "")
-  if local {
-    bridge.args.push("bridge")
-  } else {
-    let route = std.os.env("PULSE_ROUTE") ?? ""
-    if !route.starts_with("/") {
-      std.sys.Stdio.eprintln("Error: set PULSE_ROUTE to the absolute path of botlib-route for named hosts.")
-      return 1
-    }
-    bridge.program = route
-    bridge.args = ["--host", cmd.host.clone()]
+  let env_cfg = EndpointEnv {
+    runtime: std.os.env("XDG_RUNTIME_DIR") ?? "",
+    state: std.os.env("XDG_STATE_HOME") ?? "",
+    home: std.os.env("HOME") ?? "",
+    local_mode: std.os.env("PULSE_LOCAL") ?? "",
+    route_bin: std.os.env("PULSE_ROUTE") ?? "",
   }
-  let opts = std.sys.SpawnOptions.piped()
-  opts.stderr = .Null
+  let local = cmd.endpoint.is_empty() && (cmd.host.is_empty() || cmd.host == "local")
+  if cmd.endpoint.is_empty() && !local && !env_cfg.route_bin.starts_with("/") {
+    std.sys.Stdio.eprintln("Error: set PULSE_ROUTE to the absolute path of botlib-route for named hosts.")
+    return 1
+  }
+  let .Some(initial_ep) = resolve_endpoint(cmd, env_cfg) else {
+    std.sys.Stdio.eprintln("Error: cannot resolve botd endpoint. Check XDG_RUNTIME_DIR, HOME, or --endpoint.")
+    return 1
+  }
+  let active_ep = initial_ep
   let s = selected(cmd)
-  let wire = botlib.local.session(path, botlib.client.open(""))
-  defer botlib.local.Session.close(move wire)
   let lookup = cmd.mode == Mode.Sessions || !cmd.session.is_empty()
   let attempts = if lookup { 3u64 } else { 2u64 }
-  for attempt in 0..attempts {
+  let attempt = 0u64
+  while attempt < attempts {
     s.disconnected = false
-    let transport: Option<std.sys.IoChild> = if direct {
-      std.mem.swap(mut s.client, mut wire.client)
-      let ok = wire.connect()
-      std.mem.swap(mut s.client, mut wire.client)
-      if !ok {
-        std.sys.Stdio.eprintln("Error: cannot verify local botd socket. Check daemon and access.")
-        return 1
+    let wire = botlib.transport.host_session(active_ep.clone(), botlib.client.open(""))
+    defer botlib.transport.HostSession.close(move wire)
+    std.mem.swap(mut s.client, mut wire.client)
+    let ok = wire.connect()
+    std.mem.swap(mut s.client, mut wire.client)
+    if !ok {
+      match active_ep {
+        .Unix { .. } => std.sys.Stdio.eprintln("Error: cannot verify local botd socket. Check daemon and access."),
+        .Tcp { .. } => std.sys.Stdio.eprintln("Error: cannot connect to remote botd endpoint. Check host, port, and credentials."),
+        .Bridge { .. } => std.sys.Stdio.eprintln("Error: cannot start bridge. Check PATH or PULSE_ROUTE."),
       }
-      .None
-    } else {
-      let child = try { std.sys.spawn_io(bridge, opts)? } catch {
-        std.sys.IoError { .. } => {
-          std.sys.Stdio.eprintln("Error: cannot start bridge. Check PATH or PULSE_ROUTE.")
-          return 1
-        },
-      }
-      if !bridge_write(mut child, s.client.start()) {
-        std.sys.IoChild.abort(move child)
-        break
-      }
-      .Some(move child)
+      return 1
     }
-    defer abort_bridge(move transport)
     if lookup && attempt == 0 {
-      if !load_sessions(mut s, mut wire, mut transport) { break }
+      if !load_sessions(mut s, mut wire) { break }
       if cmd.mode == Mode.Sessions { return list_sessions(s.client) }
       let .Some(client) = select_session(s.client, cmd.session) else { return 1 }
       // Only the first connection resolves a prefix. Reconnect the bound
       // session on this route even if the inventory changes later.
-      if direct { wire.disconnect() }
+      wire.disconnect()
       s.client = move client
+      attempt += 1
       continue
     }
-    let quit = session(mut s, mut wire, mut transport)
-    if direct {
-      std.mem.swap(mut s.client, mut wire.client)
-      wire.disconnect()
-      std.mem.swap(mut s.client, mut wire.client)
-    } else { s.client.lost() }
+    let quit = session(mut s, mut wire, active_ep)
+    std.mem.swap(mut s.client, mut wire.client)
+    wire.disconnect()
+    std.mem.swap(mut s.client, mut wire.client)
+    if std.mem.replace(mut s.pending_switch, .None) is .Some(sw) {
+      if sw.endpoint is .Some(next_ep) { active_ep = next_ep }
+      if !sw.host_alias.is_empty() { s.host_alias = sw.host_alias.clone() }
+      s.bound = ""
+      s.server = ""
+      s.log_id = ""
+      s.role = ""
+      s.receipt = ""
+      if !sw.thread_id.is_empty() {
+        s.client = botlib.client.open(sw.thread_id)
+      } else if !sw.bot_name.is_empty() {
+        s.client = botlib.client.resolve(s.host_alias, sw.bot_name)
+      }
+      attempt = 0
+      attempts = 2
+      continue
+    }
     if quit && s.client.unknown.is_empty() { return 0 }
     if !s.disconnected || s.bound.is_empty() || !s.client.unknown.is_empty()
       || !s.client.error.is_empty() || attempt + 1 == attempts { break }
@@ -289,13 +431,14 @@ fn attach(cmd: Command) -> u8 needs {
     pause_draft(mut s)
     s.receipt = ""
     s.notice = "Reconnected"
+    attempt += 1
   }
   if !s.client.unknown.is_empty() {
     std.sys.Stdio.eprintln("Error: outcome unknown for command ${s.client.unknown}. Pulse stopped sending.")
     std.sys.Stdio.eprintln("Check thread ${clean(s.bound)} on the original daemon (${clean(s.server)}).")
     std.sys.Stdio.eprintln("Do not resend. Verify the command in botd history or ask the operator to check this ID.")
   } else if s.client.error == "unknown_method" {
-    let host = if local { "local" } else { clean(cmd.host) }
+    let host = if local { "local" } else { clean(s.host_alias) }
     let required = if cmd.thread.is_empty() { "subscribe_management and thread subscriptions" } else { "thread subscriptions" }
     std.sys.Stdio.eprintln("Error: incompatible botd on ${host}. Check support for ${required} (unknown_method).")
   } else if !s.client.error.is_empty() {

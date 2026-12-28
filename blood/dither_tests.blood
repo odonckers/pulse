@@ -1,0 +1,80 @@
+namespace pulse
+
+test "highlands dither cells are deterministic and use only discrete ramp stops" {
+  let stops = botlib.highlands.ramp_crimson()
+  for mode_depth in [terminal.ColorDepth.Truecolor, terminal.ColorDepth.C256] {
+    let row_a = dither_row(0u32, 40u16, DitherRamp.Crimson, mode_depth, true)
+    let row_b = dither_row(0u32, 40u16, DitherRamp.Crimson, mode_depth, true)
+    assert row_a.len() == 40
+    for i in 0..40 {
+      assert row_a[i] == row_b[i]
+      assert row_a[i].glyph == "▀"
+      assert row_a[i].fg is .Some(fg) && stops.contains(fg)
+      assert row_a[i].bg is .Some(bg) && stops.contains(bg)
+    }
+  }
+}
+
+test "highlands dither uses ordered shade blocks on c16 and zero color on mono" {
+  let c16 = dither_row(1u32, 24u16, DitherRamp.Sky, terminal.ColorDepth.C16, false)
+  let mono = dither_row(1u32, 24u16, DitherRamp.Sky, terminal.ColorDepth.Mono, false)
+  let shades: Vec<str> = [" ", "░", "▒", "▓", "█"]
+  for i in 0..24 {
+    assert shades.contains(c16[i].glyph)
+    assert c16[i].fg is .Some(_)
+    assert shades.contains(mono[i].glyph)
+    assert mono[i].fg is .None && mono[i].bg is .None
+  }
+}
+
+test "mono rendered dither chrome emits zero ANSI color escapes" {
+  let s = live("01941234-0abc-7000-8000-111111111111")
+  s.client.live = true
+  s.client.exists = true
+  s.client.host.role = "operator"
+  s.client.title = "Highlands Check"
+  for dims in [(120u16, 36u16), (80u16, 24u16), (34u16, 10u16)] {
+    let app = tui.TestApp.new_mono<Intent>(dims.0, dims.1)
+    app.draw { mut v => thread(mut s, mut v) }
+    let ansi = app.ansi_str()
+    assert !ansi.contains("38;2;") && !ansi.contains("48;2;")
+    assert !ansi.contains("38;5;") && !ansi.contains("48;5;")
+    assert !ansi.contains("\x1b[31") && !ansi.contains("\x1b[91") && !ansi.contains("\x1b[41")
+    assert app.contains("[|_ Pulse")
+  }
+}
+
+test "truecolor highlands palette uses canonical botlib.highlands hex colors at 120x36 and 80x24" {
+  let s = live("01941234-0abc-7000-8000-111111111111")
+  s.client.live = true
+  s.client.exists = true
+  s.client.host.role = "operator"
+  s.client.title = "Highlands Live"
+  for dims in [(120u16, 36u16), (80u16, 24u16)] {
+    let app = tui.TestApp.new<Intent>(dims.0, dims.1)
+    app.draw { mut v => thread(mut s, mut v) }
+    let ansi = app.ansi_str()
+    // OpenCode dark monochrome theme: COL_NATIVE_BG = 0x161616 (22;22;22), COL_NATIVE_TEXT = 0xededed (237;237;237)
+    assert ansi.contains("48;2;22;22;22")
+    assert ansi.contains("38;2;237;237;237")
+    assert app.contains("▀")
+    assert app.contains("Highlands Live")
+  }
+}
+
+test "c16 and c256 highlands rendering produces clean deterministic fallback" {
+  let s = fixture()
+  let c256_caps = terminal.caps_for_env("xterm-256color", "", .None, .None, false)
+  assert c256_caps.color == terminal.ColorDepth.C256
+  let c16_caps = terminal.caps_for_env("vt100", "", .None, .None, false)
+  assert c16_caps.color == terminal.ColorDepth.C16
+  let pal_c256 = palette(tui.Theme.dark(terminal.ColorDepth.C256))
+  assert pal_c256.paper == tui.Color.hex(botlib.highlands.COL_NATIVE_BG)
+  assert pal_c256.accent == tui.Color.hex(botlib.highlands.COL_NATIVE_INVERSE_BG)
+  let pal_c16 = palette(tui.Theme.dark(terminal.ColorDepth.C16))
+  assert pal_c16.paper == tui.Color.default()
+  assert pal_c16.accent == tui.Color.ansi(1u8)
+  let pal_mono = palette(tui.Theme.dark(terminal.ColorDepth.Mono))
+  assert pal_mono.paper == tui.Color.default() && pal_mono.accent == tui.Color.default()
+  let _ = s
+}

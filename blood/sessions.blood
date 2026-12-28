@@ -33,3 +33,44 @@ fn select_session(c: botlib.client.Client, prefix: str) -> Option<botlib.client.
   }
   c.reopen(c.epoch, id)
 }
+
+fn project_title_for(projects: Vec<botlib.client.Project>, project_id: str) -> str {
+  for p in projects {
+    if p.id == project_id { return clean(p.title) }
+  }
+  if project_id.len() > 8 {
+    return std.text.from_utf8_lossy(project_id[0..8])
+  }
+  clean(project_id)
+}
+
+fn find_project(projects: Vec<botlib.client.Project>, query: str) -> Option<botlib.client.Project> {
+  if projects.is_empty() { return .None }
+  if query.is_empty() { return .Some(projects[0].clone()) }
+  for p in projects {
+    if p.id == query || p.title == query || p.id.starts_with(query) {
+      return .Some(p.clone())
+    }
+  }
+  .None
+}
+
+fn split_bot_host(target: str) -> (str, str) {
+  let at: Option<u64> = for i in 0..target.len() {
+    if target.byte(i) == '@' { break .Some(i) }
+  } else { .None }
+  match at {
+    .Some(idx) => {
+      let bot = std.text.from_utf8_lossy(target[0..idx])
+      let host = if idx + 1 < target.len() {
+        std.text.from_utf8_lossy(target[idx + 1..target.len()])
+      } else { "" }
+      (bot, host)
+    },
+    .None => (target.clone(), ""),
+  }
+}
+
+fn short_id(id: str) -> str {
+  if id.len() > 8 { std.text.from_utf8_lossy(id[0..8]) } else { clean(id) }
+}

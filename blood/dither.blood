@@ -1,0 +1,229 @@
+namespace pulse
+
+/// Discrete Hudson Highlands dither ramps backed by `botlib.highlands`.
+@derive(Copy, std.Eq)
+enum DitherRamp {
+  Sky,
+  Crimson,
+  Surface,
+  Water,
+  NativeAccent,
+  PanelCover,
+  LightCover,
+}
+
+fn color_mode(depth: terminal.ColorDepth) -> botlib.highlands.ColorMode {
+  match depth {
+    terminal.ColorDepth.Truecolor => botlib.highlands.ColorMode.TrueColor,
+    terminal.ColorDepth.C256 => botlib.highlands.ColorMode.C256,
+    terminal.ColorDepth.C16 => botlib.highlands.ColorMode.C16,
+    terminal.ColorDepth.Mono => botlib.highlands.ColorMode.Mono,
+  }
+}
+
+fn dither_stops(ramp: DitherRamp) -> Vec<u32> {
+  match ramp {
+    .Sky => botlib.highlands.ramp_sky(),
+    .Crimson => botlib.highlands.ramp_crimson(),
+    .Surface => botlib.highlands.ramp_surface(),
+    .Water => botlib.highlands.ramp_water(),
+    .NativeAccent => botlib.highlands.ramp_native_accent(),
+    .PanelCover => botlib.highlands.ramp_panel_cover_down(),
+    .LightCover => botlib.highlands.ramp_panel_cover_light(),
+  }
+}
+
+/// Map a discrete Hudson Highlands hex color onto clean 16-color ANSI accents.
+fn hex_to_ansi16(hex: u32) -> tui.Color {
+  if hex == botlib.highlands.COL_SNOW || hex == botlib.highlands.COL_IVORY {
+    return tui.Color.ansi(7u8)
+  }
+  if hex == botlib.highlands.COL_WARM || hex == botlib.highlands.COL_PALE {
+    return tui.Color.ansi(3u8)
+  }
+  if hex == botlib.highlands.COL_SKY_LOW || hex == botlib.highlands.COL_FIRE
+    || hex == botlib.highlands.COL_RED || hex == botlib.highlands.COL_SKY_HORIZON
+    || hex == botlib.highlands.COL_LIGHT || hex == botlib.highlands.COL_ROSE {
+    return tui.Color.ansi(9u8)
+  }
+  if hex == botlib.highlands.COL_WINE || hex == botlib.highlands.COL_RIDGE_NEAR
+    || hex == botlib.highlands.COL_SKY_MID || hex == botlib.highlands.COL_RIDGE_MID
+    || hex == botlib.highlands.COL_WATER_TOP || hex == botlib.highlands.COL_CLAY
+    || hex == botlib.highlands.COL_CRIMSON || hex == botlib.highlands.COL_RIDGE_FAR {
+    return tui.Color.ansi(1u8)
+  }
+  tui.Color.ansi(8u8)
+}
+
+fn dither_fg_color(cell: botlib.highlands.TerminalCell, depth: terminal.ColorDepth) -> tui.Color {
+  if depth == terminal.ColorDepth.Mono { return tui.Color.default() }
+  let .Some(hex) = cell.fg else { return tui.Color.default() }
+  if depth == terminal.ColorDepth.C16 { return hex_to_ansi16(hex) }
+  tui.Color.hex(hex)
+}
+
+fn dither_bg_color(cell: botlib.highlands.TerminalCell, depth: terminal.ColorDepth) -> tui.Color {
+  if depth == terminal.ColorDepth.Mono || depth == terminal.ColorDepth.C16 {
+    return tui.Color.default()
+  }
+  let .Some(hex) = cell.bg else { return tui.Color.default() }
+  tui.Color.hex(hex)
+}
+
+/// Produce one deterministic ordered Bayer dither cell from `botlib.highlands.terminal_dither_cell`.
+fn dither_cell(x: u32, y: u32, pos: u32, span: u32, ramp: DitherRamp, depth: terminal.ColorDepth) -> botlib.highlands.TerminalCell {
+  let stops = dither_stops(ramp)
+  botlib.highlands.terminal_dither_cell(x, y, pos, span, stops.view_of(), color_mode(depth))
+}
+
+/// Build a horizontal row of deterministic Bayer dither cells across `width` columns.
+fn dither_row(y: u32, width: u16, ramp: DitherRamp, depth: terminal.ColorDepth, reverse: bool) -> Vec<botlib.highlands.TerminalCell> {
+  let cells: Vec<botlib.highlands.TerminalCell> = []
+  if width == 0u16 { return cells }
+  let w = width.to_u32()
+  let span = if w > 1u32 { w - 1u32 } else { 1u32 }
+  let stops = dither_stops(ramp)
+  let mode = color_mode(depth)
+  for i in 0u32..w {
+    let pos = if reverse { span - i } else { i }
+    cells.push(botlib.highlands.terminal_dither_cell(i, y, pos, span, stops.view_of(), mode))
+  }
+  cells
+}
+
+/// Emit coalesced deterministic dither spans into an open `v.rich(...)` leaf.
+fn emit_dither_spans(y: u32, width: u16, ramp: DitherRamp, colors: Palette, reverse: bool, mut v: tui.View<Intent>) {
+  if width == 0u16 { return }
+  let cells = dither_row(y, width, ramp, colors.depth, reverse)
+  let run = ""
+  let run_fg = tui.Color.default()
+  let run_bg = tui.Color.default()
+  let has_run = false
+  for cell in cells {
+    let fg = dither_fg_color(cell, colors.depth)
+    let bg = dither_bg_color(cell, colors.depth)
+    if has_run && fg == run_fg && bg == run_bg {
+      run.push(cell.glyph)
+    } else {
+      if has_run {
+        v.span(run, .{ foreground: run_fg, background: run_bg })
+      }
+      run = cell.glyph.clone()
+      run_fg = fg
+      run_bg = bg
+      has_run = true
+    }
+  }
+  if has_run {
+    v.span(run, .{ foreground: run_fg, background: run_bg })
+  }
+}
+
+/// Render a full-width 1-row deterministic Highlands Bayer dither gradient band.
+fn dither_band(y: u32, width: u16, ramp: DitherRamp, colors: Palette, reverse: bool, mut v: tui.View<Intent>) {
+  if width == 0u16 { return }
+  v.rich(.{ width: .Fill }) { mut v =>
+    emit_dither_spans(y, width, ramp, colors, reverse, mut v)
+  }
+}
+
+/// Render a full-width 1-row vertical-position dither gradient strip (for multi-row horizons).
+fn dither_horizon_row(row_idx: u32, total_rows: u32, width: u16, ramp: DitherRamp, colors: Palette, mut v: tui.View<Intent>) {
+  if width == 0u16 { return }
+  let w = width.to_u32()
+  let span = if total_rows > 1u32 { total_rows - 1u32 } else { 1u32 }
+  let stops = dither_stops(ramp)
+  let mode = color_mode(colors.depth)
+  v.rich(.{ width: .Fill }) { mut v =>
+    let run = ""
+    let run_fg = tui.Color.default()
+    let run_bg = tui.Color.default()
+    let has_run = false
+    for x in 0u32..w {
+      // Combine vertical horizon progress with subtle horizontal Bayer offset (no smooth RGB).
+      let cell = botlib.highlands.terminal_dither_cell(x, row_idx, row_idx, span, stops.view_of(), mode)
+      let fg = dither_fg_color(cell, colors.depth)
+      let bg = dither_bg_color(cell, colors.depth)
+      if has_run && fg == run_fg && bg == run_bg {
+        run.push(cell.glyph)
+      } else {
+        if has_run {
+          v.span(run, .{ foreground: run_fg, background: run_bg })
+        }
+        run = cell.glyph.clone()
+        run_fg = fg
+        run_bg = bg
+        has_run = true
+      }
+    }
+    if has_run {
+      v.span(run, .{ foreground: run_fg, background: run_bg })
+    }
+  }
+}
+
+/// Render a deterministic Highlands dither divider line.
+fn dither_divider(y: u32, width: u16, colors: Palette, mut v: tui.View<Intent>) {
+  if width == 0u16 { return }
+  if colors.depth == terminal.ColorDepth.Mono {
+    let w = width.to_u32()
+    let span = if w > 1u32 { w - 1u32 } else { 1u32 }
+    let line = ""
+    for x in 0u32..w {
+      line.push(botlib.highlands.dither_shade_4x4(x, y, span - x, span))
+    }
+    v.text(line, .{ width: .Fill })
+    return
+  }
+  let ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.PanelCover }
+  dither_band(y, width, ramp, colors, false, mut v)
+}
+
+/// Render a section banner with label, optional subtitle, and trailing Bayer dither gradient.
+fn dither_banner(title: str, subtitle: str, y: u32, width: u16, ramp: DitherRamp, colors: Palette, mut v: tui.View<Intent>) {
+  let clean_title = clean(title)
+  let clean_sub = clean(subtitle)
+  let used = clean_title.len() + (if clean_sub.is_empty() { 0u64 } else { clean_sub.len() + 3u64 })
+  let inner = if width > 2u16 { width.to_u64() - 2u64 } else { 0u64 }
+  let tail: u16 = if inner > used + 5u64 { (inner - used - 2u64).to_u16() } else { 0u16 }
+  v.rich(.{ width: .Fill }) { mut v =>
+    v.span(clean_title, .{ foreground: colors.ink, background: colors.paper, bold: true })
+    if !clean_sub.is_empty() {
+      v.span(" · ${clean_sub}", .{ foreground: colors.muted, background: colors.paper })
+    }
+    if tail >= 4u16 {
+      v.span("  ", .{ foreground: colors.normal, background: colors.paper })
+      emit_dither_spans(y, tail, ramp, colors, true, mut v)
+    }
+  }
+}
+
+/// Render a deterministic Hudson Highlands welcome / empty / connecting backdrop.
+fn dither_welcome(title: str, subtitle: str, width: u16, height: u16, colors: Palette, mut v: tui.View<Intent>) {
+  let inner: u16 = if width > 2u16 { width - 2u16 } else { width }
+  let band_w: u16 = if inner > 36u16 { 36u16 } else { inner }
+  let cover_ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.PanelCover }
+  let surf_ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.Surface }
+  v.col(tui.Box { width: .Fill, height: .Fill, background: colors.paper, padding: .x(1) }) { mut v =>
+    if height >= 14u16 {
+      dither_band(0u32, band_w, cover_ramp, colors, false, mut v)
+      dither_band(1u32, band_w, surf_ramp, colors, true, mut v)
+    } else if height >= 10u16 {
+      dither_band(0u32, band_w, cover_ramp, colors, false, mut v)
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill, justify: .Center }) { mut v =>
+      v.rich(.{ width: .Fill }) { mut v =>
+        v.span("[|", .{ foreground: colors.normal, background: colors.paper, bold: true })
+        v.span("_", .{ foreground: colors.accent, background: colors.paper, bold: true })
+        v.span(" Pulse", .{ foreground: colors.ink, background: colors.paper, bold: true })
+      }
+      v.text(clean(title), .{ foreground: colors.normal, bold: true })
+      if !subtitle.is_empty() {
+        v.text(clean(subtitle), .{ foreground: colors.muted })
+      }
+    }
+    if height >= 14u16 {
+      dither_band(2u32, band_w, cover_ramp, colors, true, mut v)
+    }
+  }
+}

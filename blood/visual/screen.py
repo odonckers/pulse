@@ -55,6 +55,14 @@ class Screen:
                 key = "fg" if n == 38 else "bg"
                 self.style = replace(self.style, **{key: bytes(args[1:4]).hex()})
                 del args[:4]
+            elif n in (38, 48) and args[:1] == [5] and len(args) >= 2:
+                key = "fg" if n == 38 else "bg"
+                self.style = replace(self.style, **{key: f"c256:{args[1]}"})
+                del args[:2]
+            elif 30 <= n <= 37 or 90 <= n <= 97:
+                self.style = replace(self.style, fg=f"ansi:{n}")
+            elif 40 <= n <= 47 or 100 <= n <= 107:
+                self.style = replace(self.style, bg=f"ansi:{n}")
             else:
                 styles = {1: dict(bold=True), 2: dict(dim=True), 22: dict(dim=False, bold=False),
                           7: dict(reverse=True), 27: dict(reverse=False),
@@ -116,7 +124,7 @@ class Screen:
                 self.y += 1
             elif ch == "\b":
                 self.x = max(0, self.x - 1)
-            elif " " <= ch <= "~" or ch in "…·":
+            elif " " <= ch <= "~" or ch in "…·▀░▒▓█─│•→✓✗—":
                 if min(self.x, self.y) < 0:
                     raise ValueError("Cursor outside screen")
                 self.rows[self.y][self.x] = replace(self.style, char=ch)
