@@ -133,7 +133,8 @@ fn draw_overlay(mut s: Live, target: str, colors: Palette, mut v: tui.View<Inten
   }
   v.col(tui.Box { width: .Fill, height: .Fill, background: colors.paper, padding: .x(1) }) { mut v =>
     masthead_badge(target, title, width, colors, mut v)
-    dither_banner(title, sub, 1u32, width, DitherRamp.Crimson, colors, mut v)
+    let banner_ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.PanelCover }
+    dither_banner(title, sub, 1u32, width, banner_ramp, colors, mut v)
     if height >= 16u16 {
       dither_divider(2u32, inner, colors, mut v)
     }

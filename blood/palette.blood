@@ -44,21 +44,21 @@ fn palette(theme: tui.Theme) -> Palette {
   let h = botlib.highlands.theme()
   if theme.mode is .Light {
     return Palette {
-      paper: tui.Color.hex(0xf7f8fau32),
+      paper: tui.Color.hex(0xf7f7f7u32),
       surface: tui.Color.hex(0xffffffu32),
-      elevated: tui.Color.hex(0xeef0f4u32),
-      selected: tui.Color.hex(0xe2e6eeu32),
-      border: tui.Color.hex(0xd0d5dfu32),
-      border_active: tui.Color.hex(0x98a2b3u32),
-      normal: tui.Color.hex(0x14161au32),
-      secondary: tui.Color.hex(0x3a404cu32),
-      muted: tui.Color.hex(0x646b7au32),
-      accent: tui.Color.hex(h.accent_primary),
-      accent_bright: tui.Color.hex(botlib.highlands.COL_CRIMSON),
-      ink: tui.Color.hex(0x14161au32),
-      ok: tui.Color.hex(0x1e8e5au32),
-      warn: tui.Color.hex(0xb7791fu32),
-      err: tui.Color.hex(botlib.highlands.COL_CRIMSON),
+      elevated: tui.Color.hex(0xf2f2f2u32),
+      selected: tui.Color.hex(0xe8e8e8u32),
+      border: tui.Color.hex(0xdbdbdbu32),
+      border_active: tui.Color.hex(0xaeaeaeu32),
+      normal: tui.Color.hex(0x171717u32),
+      secondary: tui.Color.hex(0x5c5c5cu32),
+      muted: tui.Color.hex(0x808080u32),
+      accent: tui.Color.hex(0x171717u32),
+      accent_bright: tui.Color.hex(0x080808u32),
+      ink: tui.Color.hex(0x171717u32),
+      ok: tui.Color.hex(0x198b43u32),
+      warn: tui.Color.hex(0xac8833u32),
+      err: tui.Color.hex(0xd92e3cu32),
       depth: theme.depth,
       light: true,
     }
@@ -99,8 +99,9 @@ fn masthead_badge(target: str, badge: str, width: u16, colors: Palette, mut v: t
     }
     if tail >= 4u16 {
       let accent_w: u16 = if tail > 18u16 { 18u16 } else { tail }
+      let ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.NativeAccent }
       v.span("  ", .{ foreground: colors.normal, background: colors.paper })
-      emit_dither_spans(0u32, accent_w, DitherRamp.NativeAccent, colors, false, mut v)
+      emit_dither_spans(0u32, accent_w, ramp, colors, false, mut v)
     }
   }
 }

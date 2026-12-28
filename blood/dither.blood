@@ -8,6 +8,8 @@ enum DitherRamp {
   Surface,
   Water,
   NativeAccent,
+  PanelCover,
+  LightCover,
 }
 
 fn color_mode(depth: terminal.ColorDepth) -> botlib.highlands.ColorMode {
@@ -26,6 +28,8 @@ fn dither_stops(ramp: DitherRamp) -> Vec<u32> {
     .Surface => botlib.highlands.ramp_surface(),
     .Water => botlib.highlands.ramp_water(),
     .NativeAccent => botlib.highlands.ramp_native_accent(),
+    .PanelCover => botlib.highlands.ramp_panel_cover_down(),
+    .LightCover => botlib.highlands.ramp_panel_cover_light(),
   }
 }
 
@@ -171,7 +175,8 @@ fn dither_divider(y: u32, width: u16, colors: Palette, mut v: tui.View<Intent>) 
     v.text(line, .{ width: .Fill })
     return
   }
-  dither_band(y, width, DitherRamp.Crimson, colors, true, mut v)
+  let ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.PanelCover }
+  dither_band(y, width, ramp, colors, false, mut v)
 }
 
 /// Render a section banner with label, optional subtitle, and trailing Bayer dither gradient.
@@ -197,12 +202,14 @@ fn dither_banner(title: str, subtitle: str, y: u32, width: u16, ramp: DitherRamp
 fn dither_welcome(title: str, subtitle: str, width: u16, height: u16, colors: Palette, mut v: tui.View<Intent>) {
   let inner: u16 = if width > 2u16 { width - 2u16 } else { width }
   let band_w: u16 = if inner > 36u16 { 36u16 } else { inner }
+  let cover_ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.PanelCover }
+  let surf_ramp = if colors.light { DitherRamp.LightCover } else { DitherRamp.Surface }
   v.col(tui.Box { width: .Fill, height: .Fill, background: colors.paper, padding: .x(1) }) { mut v =>
     if height >= 14u16 {
-      dither_band(0u32, band_w, DitherRamp.Sky, colors, false, mut v)
-      dither_band(1u32, band_w, DitherRamp.Crimson, colors, true, mut v)
+      dither_band(0u32, band_w, cover_ramp, colors, false, mut v)
+      dither_band(1u32, band_w, surf_ramp, colors, true, mut v)
     } else if height >= 10u16 {
-      dither_band(0u32, band_w, DitherRamp.Crimson, colors, true, mut v)
+      dither_band(0u32, band_w, cover_ramp, colors, false, mut v)
     }
     v.col(tui.Box { width: .Fill, height: .Fill, justify: .Center }) { mut v =>
       v.rich(.{ width: .Fill }) { mut v =>
@@ -216,7 +223,7 @@ fn dither_welcome(title: str, subtitle: str, width: u16, height: u16, colors: Pa
       }
     }
     if height >= 14u16 {
-      dither_band(2u32, band_w, DitherRamp.Water, colors, false, mut v)
+      dither_band(2u32, band_w, cover_ramp, colors, true, mut v)
     }
   }
 }

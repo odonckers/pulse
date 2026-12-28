@@ -63,15 +63,15 @@ def exercise(env, choice, expected, quit_key):
         elif env.get("COLORTERM") != "truecolor":
             assert b"38;2;" not in frame and b"48;2;" not in frame
         else:
-            # Native dark neutral chrome + Hudson Highlands accent: COL_NATIVE_BG (17,18,20), COL_NATIVE_TEXT (242,243,245), COL_FIRE (220,31,58)
-            assert b"48;2;17;18;20" in frame, frame
-            assert b"38;2;242;243;245" in frame and b"38;2;220;31;58" in frame, frame
+            # OpenCode monochrome theme: COL_NATIVE_BG (22,22,22), COL_NATIVE_TEXT (237,237,237) + background cover-over dither
+            assert b"48;2;22;22;22" in frame, frame
+            assert b"38;2;237;237;237" in frame, frame
             assert "\u2580".encode() in frame, frame
             os.write(master, b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\")
             light = read(master, b"Request")
-            # Canonical Hudson Highlands light palette: COL_IVORY (255,243,232), COL_FIRE (220,31,58), COL_CRIMSON (171,19,46)
-            assert b"48;2;247;248;250" in light and b"38;2;220;31;58" in light, light
-            assert b"38;2;20;22;26" in light, light
+            # OpenCode monochrome light theme: #f7f7f7 (247,247,247), #171717 (23,23,23)
+            assert b"48;2;247;247;247" in light, light
+            assert b"38;2;23;23;23" in light, light
         resize(slave, 12, 38)
         proc.send_signal(signal.SIGWINCH)
         read(master, b"Tool")
